@@ -900,8 +900,6 @@ pub fn run() {
             commands::paths::game_vanilla_scan,
             commands::paths::set_game_path_override,
             commands::paths::clear_game_path_override,
-            commands::paths::set_instance_path_override,
-            commands::paths::clear_instance_path_override,
             commands::mods::set_mod_enabled,
             commands::mods::move_mods,
             commands::mods::get_loadout_conflicts,

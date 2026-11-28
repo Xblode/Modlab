@@ -83,17 +83,12 @@ function extraSlotDescription(id: string): string {
  */
 function GamePathList({
   gameId,
-  loadoutId,
   onUnwired,
 }: {
   gameId: string;
-  loadoutId: number | null;
   onUnwired: (label: string) => void;
 }) {
-  const { paths, error, saveManaged, resetManaged, saveIni, resetIni } = useGamePaths(
-    gameId,
-    loadoutId,
-  );
+  const { paths, error, saveManaged, resetManaged, saveIni, resetIni } = useGamePaths(gameId);
   const [slots, setSlots] = useState<GamePathSlot[] | null>(null);
   const [slotsError, setSlotsError] = useState<string | null>(null);
 
@@ -603,7 +598,6 @@ export function SettingsPane({
   density,
   onDensityChange,
   onUnwired,
-  loadoutId,
 }: {
   menu: SettingsMenu;
   games: DetectedGame[];
@@ -625,7 +619,6 @@ export function SettingsPane({
   density: Density;
   onDensityChange: (density: Density) => void;
   onUnwired: (label: string) => void;
-  loadoutId: number | null;
 }) {
   if (menu === "designsystem") {
     return <DesignSystemPage />;
@@ -789,7 +782,7 @@ export function SettingsPane({
                   }
                   control={<Badge tone="root">détecté</Badge>}
                 />
-                <GamePathList gameId={g.id} loadoutId={loadoutId} onUnwired={onUnwired} />
+                <GamePathList gameId={g.id} onUnwired={onUnwired} />
               </Fragment>
             ))
           )}

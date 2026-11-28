@@ -27,8 +27,16 @@ function extraSlotDescription(id: string, effective: string | null): string {
   return EXTRA_SLOT_COPY[id] ?? "Chemin déclaré par ce jeu, en plus des dossiers principaux.";
 }
 
+function isInstanceOwned(path: ManagedPath): boolean {
+  return path.update?.via === "instancePathOverride";
+}
+
+function isInstanceRoot(path: ManagedPath): boolean {
+  return path.update?.via === "instancePathOverride" && path.update.slotId === "instance_root";
+}
+
 function managedDescription(path: ManagedPath): string {
-  if (path.update?.via === "instancePathOverride" && path.update.slotId === "instance_root") {
+  if (isInstanceRoot(path)) {
     return "Dossier propre à cette instance. Un renommage ne le déplace pas.";
   }
   if (path.update?.via === "instancePathOverride") {
@@ -66,6 +74,7 @@ function ManagedRow({
   description,
   editHint,
   resetTitle,
+  onOpen,
   onSave,
   onReset,
   onError,
@@ -75,6 +84,7 @@ function ManagedRow({
   description?: string;
   editHint?: string;
   resetTitle?: string;
+  onOpen?: () => void;
   onSave: (path: ManagedPath, value: string) => Promise<void>;
   onReset: (path: ManagedPath) => Promise<void>;
   onError: (message: string) => void;
@@ -85,13 +95,14 @@ function ManagedRow({
       label={path.label}
       description={description ?? managedDescription(path)}
       path={path.effective}
-      canEdit={path.update !== null}
+      canEdit={path.update !== null && !onOpen}
       pickKind={path.kind}
       startPath={path.editPath ?? path.effective}
       editValue={path.editPath ?? ""}
       editHint={editHint}
-      canReset={path.origin === "override" && path.update !== null}
+      canReset={path.origin === "override" && path.update !== null && !onOpen}
       resetTitle={resetTitle}
+      onOpen={onOpen}
       onSave={(value) => onSave(path, value)}
       onReset={() => onReset(path)}
       onError={onError}
@@ -167,27 +178,48 @@ export function slotIdsInGamePaths(paths: GamePaths): Set<string> {
   return ids;
 }
 
-/** The folder and ini rows, without the Mon jeu heading. Réglages reuses this. */
+/**
+ * The folder and ini rows, without the Mon jeu heading. Réglages reuses this.
+ * `onOpenInstance` set (Mon jeu): the instance folder is read-only with
+ * "Ouvrir le dossier", as are its mods and config folders (`onOpenPath`). Unset (Réglages): nothing owned by an instance is drawn.
+ */
 export function GamePathRows({
   gameId,
   paths,
+  onOpenInstance,
+  onOpenPath,
   saveManaged,
   resetManaged,
   saveIni,
   resetIni,
   onError,
-}: { gameId: string; paths: GamePaths } & PathActions) {
+}: {
+  gameId: string;
+  paths: GamePaths;
+  onOpenInstance?: () => void;
+  onOpenPath?: (path: string) => void;
+} & PathActions) {
+  const inSettings = !onOpenInstance;
+  const openOwned = (path: ManagedPath) => {
+    const target = path.effective;
+    return isInstanceOwned(path) && onOpenPath && target ? () => onOpenPath(target) : undefined;
+  };
+  const shown = (path: ManagedPath) => !(inSettings && isInstanceOwned(path));
+  const showIni = !(inSettings && isInstanceOwned(paths.configDir));
   return (
     <>
       <div className="settings-group">
         <div className="settings-group-title">Dossiers</div>
-        <ManagedRow
-          epoch={gameId}
-          path={paths.gameDir}
-          onSave={saveManaged}
-          onReset={resetManaged}
-          onError={onError}
-        />
+        {shown(paths.gameDir) ? (
+          <ManagedRow
+            epoch={gameId}
+            path={paths.gameDir}
+            onOpen={isInstanceRoot(paths.gameDir) ? onOpenInstance : undefined}
+            onSave={saveManaged}
+            onReset={resetManaged}
+            onError={onError}
+          />
+        ) : null}
         {paths.referenceDir ? (
           <ManagedRow
             epoch={`${gameId}:ref`}
@@ -202,13 +234,16 @@ export function GamePathRows({
             onError={onError}
           />
         ) : null}
-        <ManagedRow
-          epoch={gameId}
-          path={paths.modsDir}
-          onSave={saveManaged}
-          onReset={resetManaged}
-          onError={onError}
-        />
+        {shown(paths.modsDir) ? (
+          <ManagedRow
+            epoch={gameId}
+            path={paths.modsDir}
+            onOpen={openOwned(paths.modsDir)}
+            onSave={saveManaged}
+            onReset={resetManaged}
+            onError={onError}
+          />
+        ) : null}
         <ManagedRow
           epoch={gameId}
           path={paths.downloadsDir}
@@ -218,15 +253,18 @@ export function GamePathRows({
           onReset={resetManaged}
           onError={onError}
         />
-        <ManagedRow
-          epoch={gameId}
-          path={paths.configDir}
-          onSave={saveManaged}
-          onReset={resetManaged}
-          onError={onError}
-        />
+        {shown(paths.configDir) ? (
+          <ManagedRow
+            epoch={gameId}
+            path={paths.configDir}
+            onOpen={openOwned(paths.configDir)}
+            onSave={saveManaged}
+            onReset={resetManaged}
+            onError={onError}
+          />
+        ) : null}
       </div>
-      {paths.iniFiles.length > 0 ? (
+      {showIni && paths.iniFiles.length > 0 ? (
         <div className="settings-group">
           <div className="settings-group-title">Fichiers .ini</div>
           {paths.iniFiles.map((file) => (
@@ -338,10 +376,14 @@ export function GamePathsSection({
   saveIni,
   resetIni,
   onError,
+  onOpenInstance,
+  onOpenPath,
 }: {
   gameId: string;
   paths: GamePaths | null;
   error: string | null;
+  onOpenInstance?: () => void;
+  onOpenPath?: (path: string) => void;
 } & PathActions) {
   return (
     <>
@@ -360,6 +402,8 @@ export function GamePathsSection({
             <GamePathRows
               gameId={gameId}
               paths={paths}
+              onOpenInstance={onOpenInstance}
+              onOpenPath={onOpenPath}
               saveManaged={saveManaged}
               resetManaged={resetManaged}
               saveIni={saveIni}

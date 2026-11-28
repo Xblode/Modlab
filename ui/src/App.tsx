@@ -607,7 +607,6 @@ export default function App() {
         density={density}
         onDensityChange={setDensity}
         onUnwired={instance.unwired}
-        loadoutId={session.activeLoadout?.id ?? null}
         communityMenu={nav.communityMenu}
         currentTab={nav.currentTab}
         activeGame={session.activeGame}

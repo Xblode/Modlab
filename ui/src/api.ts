@@ -1562,31 +1562,6 @@ export async function setGamePathOverride(
   return invoke<GamePathSlot[]>("set_game_path_override", { gameId, slotId, path });
 }
 
-/** Point one slot of one instance at a folder. Nothing already installed is moved. */
-export async function setInstancePathOverride(
-  instanceId: number,
-  slotId: string,
-  path: string,
-): Promise<void> {
-  if (!isTauri()) {
-    throw new Error("La modification des chemins n'est disponible que dans le shell Tauri.");
-  }
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke("set_instance_path_override", { instanceId, slotId, path });
-}
-
-/** Drop a human override for one instance slot. The stored folder stays. */
-export async function clearInstancePathOverride(
-  instanceId: number,
-  slotId: string,
-): Promise<void> {
-  if (!isTauri()) {
-    throw new Error("La modification des chemins n'est disponible que dans le shell Tauri.");
-  }
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke("clear_instance_path_override", { instanceId, slotId });
-}
-
 /** Drop a human override for one slot, falling back to auto-detection again. */
 export async function clearGamePathOverride(
   gameId: string,

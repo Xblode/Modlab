@@ -2,11 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import {
   clearDownloadsDirOverride,
   clearGamePathOverride,
-  clearInstancePathOverride,
   getGamePaths,
   setDownloadsDirOverride,
   setGamePathOverride,
-  setInstancePathOverride,
   type GamePaths,
   type ManagedPath,
 } from "../api";
@@ -49,9 +47,7 @@ export function useGamePaths(gameId: string, loadoutId: number | null = null) {
     if (!path.update) return;
     if (path.update.via === "gamePathOverride") {
       await setGamePathOverride(current, path.update.slotId, value);
-    } else if (path.update.via === "instancePathOverride") {
-      await setInstancePathOverride(path.update.instanceId, path.update.slotId, value);
-    } else {
+    } else if (path.update.via === "downloadsDirOverride") {
       await setDownloadsDirOverride(value);
     }
     await reload(current);
@@ -62,9 +58,7 @@ export function useGamePaths(gameId: string, loadoutId: number | null = null) {
     if (!path.update) return;
     if (path.update.via === "gamePathOverride") {
       await clearGamePathOverride(current, path.update.slotId);
-    } else if (path.update.via === "instancePathOverride") {
-      await clearInstancePathOverride(path.update.instanceId, path.update.slotId);
-    } else {
+    } else if (path.update.via === "downloadsDirOverride") {
       await clearDownloadsDirOverride();
     }
     await reload(current);

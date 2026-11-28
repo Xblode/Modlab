@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
   getSkseStatus,
+  revealInstanceFolder,
+  revealPath,
   type DetectedGame,
   type GamePaths,
   type LoadoutDto,
@@ -206,6 +208,24 @@ export default function DashboardPage({
             saveIni={gamePaths.saveIni}
             resetIni={gamePaths.resetIni}
             onError={onUnwired}
+            onOpenPath={
+              loadoutId === null
+                ? undefined
+                : (path) => {
+                    void revealPath(path).catch((e: unknown) =>
+                      onUnwired(e instanceof Error ? e.message : String(e)),
+                    );
+                  }
+            }
+            onOpenInstance={
+              loadoutId === null
+                ? undefined
+                : () => {
+                    void revealInstanceFolder(loadoutId).catch((e: unknown) =>
+                      onUnwired(e instanceof Error ? e.message : String(e)),
+                    );
+                  }
+            }
           />
           <VanillaControlSection gameId={game.id} />
         </div>

@@ -29,6 +29,7 @@ export function PathRow({
   editHint,
   canReset,
   resetTitle = "Revenir à la détection automatique",
+  onOpen,
   onSave,
   onReset,
   onError,
@@ -47,6 +48,8 @@ export function PathRow({
   editHint?: string;
   canReset: boolean;
   resetTitle?: string;
+  /** Read-only row with a folder to reveal: "Ouvrir le dossier" replaces Parcourir. */
+  onOpen?: () => void;
   onSave: (value: string) => Promise<void>;
   onReset: () => Promise<void>;
   onError: (message: string) => void;
@@ -168,19 +171,32 @@ export function PathRow({
               void commit();
             }}
           />
-          <Button
-            variant="sm-ghost"
-            className="dash-browse"
-            title={browseTitle}
-            disabled={!canEdit}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => {
-              void browse();
-            }}
-          >
-            <Ico name="folder" />
-            Parcourir
-          </Button>
+          {onOpen ? (
+            <Button
+              variant="sm-ghost"
+              className="dash-browse"
+              title="Ouvrir le dossier dans l’explorateur"
+              disabled={!path}
+              onClick={onOpen}
+            >
+              <Ico name="folder" />
+              Ouvrir le dossier
+            </Button>
+          ) : (
+            <Button
+              variant="sm-ghost"
+              className="dash-browse"
+              title={browseTitle}
+              disabled={!canEdit}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                void browse();
+              }}
+            >
+              <Ico name="folder" />
+              Parcourir
+            </Button>
+          )}
           {canReset ? (
             <IconButton
               name="refresh"

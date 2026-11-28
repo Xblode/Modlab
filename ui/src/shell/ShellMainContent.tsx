@@ -42,7 +42,6 @@ export type ShellMainContentProps = {
   density: Density;
   onDensityChange: (d: Density) => void;
   onUnwired: (label: string) => void;
-  loadoutId: number | null;
   communityMenu: CommunityMenuId;
   currentTab: TabId;
   activeGame: DetectedGame | undefined;
@@ -183,7 +182,6 @@ export function ShellMainContent(props: ShellMainContentProps) {
     density,
     onDensityChange,
     onUnwired,
-    loadoutId,
     communityMenu,
     currentTab,
     activeGame,
@@ -208,7 +206,6 @@ export function ShellMainContent(props: ShellMainContentProps) {
         density={density}
         onDensityChange={onDensityChange}
         onUnwired={onUnwired}
-        loadoutId={loadoutId}
       />
     );
   }
