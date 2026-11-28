@@ -659,6 +659,17 @@ pub fn install_plan(
     for mapping in &logical {
         expand_mapping(content_root, &root_canon, mapping, &mut seq, &mut planned)?;
     }
+    // Every destination ends up joined onto the new mod folder: one that
+    // climbs out (`..`), or names a root or a drive, would write elsewhere.
+    if let Some(bad) = planned
+        .iter()
+        .find(|file| !relative_stays_inside(&file.destination))
+    {
+        return Err(format!(
+            "chemin de destination refusé : {}",
+            bad.destination.display()
+        ));
+    }
     Ok(collapse(planned)
         .into_iter()
         .map(|file| FileMapping {
@@ -1900,6 +1911,49 @@ Ligne 2</description>
             file.destination == PathBuf::from("b.txt")
                 && file.source == PathBuf::from("Bundle/b.txt")
         }));
+    }
+
+    #[test]
+    fn a_destination_that_leaves_the_mod_folder_is_refused_and_a_plain_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "A").unwrap();
+        fs::create_dir_all(dir.path().join("Core")).unwrap();
+        fs::write(dir.path().join("Core").join("b.txt"), "B").unwrap();
+        for destination in [
+            "../x.txt",
+            "sub/../../x.txt",
+            "/x.txt",
+            "C:/x.txt",
+            "C:x.txt",
+        ] {
+            let xml = format!(
+                r#"<config><requiredInstallFiles>
+                <file source="a.txt" destination="{destination}"/>
+              </requiredInstallFiles></config>"#
+            );
+            let module = parse(&xml).unwrap();
+            let err = install_plan(dir.path(), &module, &[], &empty_env()).unwrap_err();
+            assert!(err.contains("refusé"), "{destination}: {err}");
+        }
+        let folder = r#"<config><requiredInstallFiles>
+          <folder source="Core" destination="../up"/>
+        </requiredInstallFiles></config>"#;
+        let err = install_plan(dir.path(), &parse(folder).unwrap(), &[], &empty_env()).unwrap_err();
+        assert!(err.contains("refusé"), "{err}");
+
+        // Empty and `.` mean the mod root, as before.
+        let ok = r#"<config><requiredInstallFiles>
+          <file source="a.txt" destination=""/>
+          <folder source="Core" destination="."/>
+          <folder source="Core" destination="deep/er"/>
+        </requiredInstallFiles></config>"#;
+        let plan = install_plan(dir.path(), &parse(ok).unwrap(), &[], &empty_env()).unwrap();
+        let mut dests: Vec<String> = plan
+            .iter()
+            .map(|f| f.destination.to_string_lossy().replace('\\', "/"))
+            .collect();
+        dests.sort();
+        assert_eq!(dests, vec!["./b.txt", "a.txt", "deep/er/b.txt"]);
     }
 
     #[test]

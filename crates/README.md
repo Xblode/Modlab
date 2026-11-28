@@ -27,7 +27,7 @@ Avant de committer : la section « Avant de committer » de `CLAUDE.md`.
 Moteur Rust unique : **SQLite + journal d'événements = vérité**. L'UI, la CLI et le MCP n'écrivent l'état que par lui. Aucune logique Skyrim, Minecraft, Nexus ou CurseForge ici, seulement des primitives et des contrats (`GameAdapter`, transactions, loadouts).
 
 - `transaction` : cycle plan → snapshot → apply → rollback. `store` : magasin de contenu adressé par hash (CAS).
-- `loadout`, `instance_root`, `install`, `archive`, `download` : profils, racines d'instance, installation, archives, téléchargements.
+- `loadout`, `instance_root`, `install`, `install_flow`, `archive`, `download` : profils, racines d'instance, installation, parcours d'installation d'une archive (inspecter, copier, enregistrer ; refuse tout dossier hors du dossier temporaire du mod), archives, téléchargements.
 - `game_adapter` : le trait d'adaptateur de jeu, implémenté par les crates `modlab-game-*`.
 - `conflicts`, `mod_meta`, `mod_config`, `mod_measure`, `filename_meta`, `files`, `data_root` : conflits, métadonnées, taille et date d'installation, nom de fichier de téléchargement, fichiers, racine des données.
 - Tests : `tests/fixtures.rs`. La sécurité des fichiers est non négociable ; l'intégration se fait sur fixtures uniquement.
@@ -38,7 +38,7 @@ Moteur Rust unique : **SQLite + journal d'événements = vérité**. L'UI, la CL
 
 Les règles propres à Skyrim, que le Core ne connaît pas.
 
-- `engine` : le moteur de Skyrim (SKSE). `fomod` : installateurs FOMOD. `graphics` : réglages graphiques. `installer` : classement des fichiers d'une archive.
+- `engine` : le moteur de Skyrim (SKSE). `fomod` : installateurs FOMOD. `fomod_wizard` : ce que l'assistant FOMOD affiche, calculé selon la branche. `graphics` : réglages graphiques. `installer` : classement des fichiers d'une archive.
 - `mo2` : import d'un profil MO2 (lecture seule). `usvfs` : déploiement par USVFS.
 - `archive_meta` : infos lues dans `fomod/info.xml` et `meta.ini`. `categories` : liste fixe de catégories Skyrim. `dependencies` : dépendances manquantes ou désactivées d'un mod.
 - `plugins` : ordre de chargement et `plugins.txt`. `skse` : détection et rapport de session SKSE. `tool_archive` : reconnaît SKSE parmi les mods. `vanilla` : ce qui n'appartient pas à un `Data/` vanilla.

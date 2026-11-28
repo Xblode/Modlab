@@ -1060,7 +1060,7 @@ pub fn categories(core: &Core) -> Result<Vec<String>> {
     core.select_mod_categories()
 }
 
-/// What `install_archived` needs to know before unpacking.
+/// What an install of an archive needs to know before unpacking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchivedMod {
     pub name: String,

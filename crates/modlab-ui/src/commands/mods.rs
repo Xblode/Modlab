@@ -10,11 +10,13 @@ use modlab_core::game_adapter::{
     ResolvedDependency, SlotPath, ToolClassifyQuery,
 };
 #[allow(unused_imports)]
-use modlab_core::{conflicts, download, loadout, transaction, Core};
+use modlab_core::{conflicts, download, install_flow, loadout, transaction, Core};
 #[allow(unused_imports)]
 use modlab_game_minecraft::MinecraftAdapter;
 #[allow(unused_imports)]
 use modlab_game_skyrim::fomod;
+#[allow(unused_imports)]
+use modlab_game_skyrim::fomod_wizard::{self, FomodModuleDto};
 #[allow(unused_imports)]
 use modlab_game_skyrim::installer::ArchiveShape;
 #[allow(unused_imports)]
@@ -392,7 +394,7 @@ pub(crate) async fn uninstall_mod(
             &state.data_root,
             loadout_id,
             mod_id,
-            &mod_dest_dir(&state, mod_id),
+            &modlab_core::install::mod_dir(&state.data_root, mod_id),
         );
         if let Err(err) = uninstalled {
             drop(guards);
@@ -463,21 +465,11 @@ pub(crate) async fn inspect_archived_mod(
     off_ui(move || {
         let state = app.state::<AppState>();
         let _busy = state.claim_mod(mod_id)?;
-        let (pending, adapter) = {
+        let inspection = {
             let core = state.core.lock().map_err(|e| e.to_string())?;
-            let pending =
-                modlab_core::download::archived_mod(&core, mod_id).map_err(|e| e.to_string())?;
-            let adapter = adapter_for_mod(&core, mod_id)?;
-            (pending, adapter)
+            install_flow::begin_inspection(&core, registry(), mod_id)?
         };
-        let staged = adapter.stage_archive(
-            &state.data_root,
-            mod_id,
-            &modlab_core::game_adapter::ArchiveSource {
-                name: &pending.name,
-                archive_path: &pending.archive_path,
-            },
-        )?;
+        let staged = inspection.stage(&state.data_root, mod_id)?;
         Ok(ArchivePlanDto {
             mod_id,
             name: staged.name,
@@ -491,93 +483,13 @@ pub(crate) async fn inspect_archived_mod(
     .await
 }
 
-fn mod_dest_dir(state: &AppState, mod_id: i64) -> PathBuf {
-    state.data_root.join("mods").join(mod_id.to_string())
-}
-
-fn adapter_for_mod(
-    core: &Core,
-    mod_id: i64,
-) -> Result<&'static dyn modlab_core::game_adapter::GameAdapter, String> {
-    let loadout_id = core
-        .loadout_id_for_mod(mod_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Ce mod n'est dans aucune instance.".to_string())?;
-    crate::adapter_for_loadout(core, loadout_id)?
-        .ok_or_else(|| "Ce jeu ne sait pas installer une archive.".to_string())
-}
-
-fn commit_prepared(
-    core: &Core,
-    data_root: &Path,
-    loadout_id: i64,
-    mod_id: i64,
-    prepared: modlab_core::game_adapter::PreparedMod,
-) -> Result<(), String> {
-    use modlab_core::game_adapter::PreparedMod;
-    match prepared {
-        PreparedMod::Directory {
-            dest,
-            swap,
-            adjustments,
-        } => modlab_core::install::commit_prepared_install(
-            core,
-            loadout_id,
-            mod_id,
-            &dest,
-            adjustments,
-            swap,
-        )
-        .map_err(|e| e.to_string()),
-        PreparedMod::Files {
-            primary,
-            placed,
-            adjustments,
-        } => {
-            let committed = modlab_core::install::commit_placed_path(
-                core,
-                loadout_id,
-                mod_id,
-                &primary,
-                adjustments,
-            );
-            if let Err(err) = committed {
-                for path in &placed {
-                    if path.exists() {
-                        let _ = modlab_core::files::move_to_trash(data_root, path);
-                    }
-                }
-                return Err(err.to_string());
-            }
-            Ok(())
-        }
-    }
-}
-
-/// The mod must still be an archived row of this loadout. Called again
-/// after the file copy, which runs without the database lock.
-fn require_pending_archive(core: &Core, loadout_id: i64, mod_id: i64) -> Result<(), String> {
-    let rows = loadout::entries(core, loadout_id).map_err(|e| e.to_string())?;
-    if rows
-        .iter()
-        .any(|row| row.mod_id == mod_id && row.status == loadout::STATUS_ARCHIVED)
-    {
-        Ok(())
-    } else {
-        Err(
-            "Ce mod n'est plus une archive en attente dans cette instance — installation annulée."
-                .into(),
-        )
-    }
-}
-
 /// Finish the install of an archive that does not need a wizard.
 ///
 /// The copy runs without the database lock. The lock is taken again for
 /// plan → apply → commit. A directory install rolls back through `DirSwap`;
 /// a file install moves the new files to the trash. Two installs of
 /// different mods may copy at the same time; a second install of this mod
-/// is refused.
+/// is refused. `content_root` has to be this mod's own temporary folder.
 #[tauri::command]
 pub(crate) async fn install_archived_mod(
     app: tauri::AppHandle,
@@ -588,301 +500,49 @@ pub(crate) async fn install_archived_mod(
     off_ui(move || {
         let state = app.state::<AppState>();
         let _busy = state.claim_mod(mod_id)?;
-        let prepared = prepare_for(&state, mod_id, loadout_id, &content_root, &[], false)?;
-        let rows = finish_install(&state, mod_id, loadout_id, prepared)?;
-        Ok(rows)
+        run_install(&state, mod_id, loadout_id, &content_root, &[], false)
     })
     .await
 }
 
-fn prepare_for(
+/// The FOMOD wizard's view of the branch. The caller holds the database lock.
+/// Where Skyrim's executable is stays a launch-code lookup; the Skyrim crate
+/// only receives the path.
+fn fomod_branch(core: &Core, loadout_id: i64) -> Result<fomod_wizard::Branch, String> {
+    let exe = super::launch::skyrim_install_paths(core).map(|(_, exe)| exe);
+    fomod_wizard::Branch::read(core, loadout_id, exe.as_deref())
+}
+
+/// Read, copy, commit: the three steps of `modlab_core::install_flow`, with
+/// the database lock taken only around the first and the last.
+fn run_install(
     state: &AppState,
     mod_id: i64,
     loadout_id: i64,
     content_root: &str,
     picked: &[String],
     guided: bool,
-) -> Result<modlab_core::game_adapter::PreparedMod, String> {
-    let content_root = PathBuf::from(content_root);
-    let dest = mod_dest_dir(state, mod_id);
-    let (adapter, pending, target, snapshot, version) = {
-        let core = state.core.lock().map_err(|e| e.to_string())?;
-        let pending =
-            modlab_core::download::archived_mod(&core, mod_id).map_err(|e| e.to_string())?;
-        let adapter = crate::adapter_for_loadout(&core, loadout_id)?
-            .ok_or_else(|| "Ce jeu ne sait pas installer une archive.".to_string())?;
-        let target = crate::paths::install_target_for_loadout(&core, &state.data_root, loadout_id)?;
-        let (snapshot, version) = if guided {
-            let pair = fomod_branch(&core, loadout_id)?;
-            (Some(pair.0), pair.1)
-        } else {
-            (None, None)
-        };
-        (adapter, pending, target, snapshot, version)
-    };
-    let branch_file = |file: &str| match &snapshot {
-        Some(snapshot) => branch_file_state(snapshot, file),
-        None => modlab_core::game_adapter::BranchFileState::Missing,
-    };
-    let job = modlab_core::game_adapter::PrepareInstall {
-        data_root: &state.data_root,
-        mod_id,
-        name: &pending.name,
-        archive_path: &pending.archive_path,
-        content_root: &content_root,
-        dest: &dest,
-        instance_root: target.as_ref().map(|target| target.instance_root.as_path()),
-        mods_dir: target.as_ref().map(|target| target.mods_dir.as_path()),
-        resource_packs: target
-            .as_ref()
-            .map(|target| target.resource_packs.as_path()),
-        shader_packs: target.as_ref().map(|target| target.shader_packs.as_path()),
-        picked,
-        game_version: version.as_deref(),
-        branch_file: &branch_file,
-    };
-    if guided {
-        adapter.prepare_guided(&job)
-    } else {
-        adapter.prepare_install(&job)
-    }
-}
-
-fn abandon_prepared(data_root: &Path, prepared: modlab_core::game_adapter::PreparedMod) {
-    use modlab_core::game_adapter::PreparedMod;
-    match prepared {
-        PreparedMod::Directory { swap, .. } => drop(swap),
-        PreparedMod::Files { placed, .. } => {
-            for path in placed {
-                if path.exists() {
-                    let _ = modlab_core::files::move_to_trash(data_root, &path);
-                }
-            }
-        }
-    }
-}
-
-fn finish_install(
-    state: &AppState,
-    mod_id: i64,
-    loadout_id: i64,
-    prepared: modlab_core::game_adapter::PreparedMod,
 ) -> Result<Vec<ModRowDto>, String> {
+    let job = {
+        let core = state.core.lock().map_err(|e| e.to_string())?;
+        let read_branch = |core: &Core| Ok(fomod_branch(core, loadout_id)?.into_guided());
+        install_flow::InstallJob::load(
+            &core,
+            registry(),
+            &state.data_root,
+            mod_id,
+            loadout_id,
+            if guided { Some(&read_branch) } else { None },
+        )?
+    };
+    let prepared = job.prepare(&state.data_root, Path::new(content_root), picked)?;
     let rows = {
         let core = state.core.lock().map_err(|e| e.to_string())?;
-        if let Err(err) = require_pending_archive(&core, loadout_id, mod_id) {
-            abandon_prepared(&state.data_root, prepared);
-            return Err(err);
-        }
-        commit_prepared(&core, &state.data_root, loadout_id, mod_id, prepared)?;
-        crate::refresh_mod_metadata_after_install(&core, mod_id)?;
+        job.commit(&core, &state.data_root, prepared)?;
         entries_dto(&core, loadout_id)?
     };
-    if let Some(adapter) = {
-        let core = state.core.lock().map_err(|e| e.to_string())?;
-        crate::adapter_for_loadout(&core, loadout_id)?
-    } {
-        adapter.discard_stage(&state.data_root, mod_id);
-    }
+    job.discard_stage(&state.data_root);
     Ok(rows)
-}
-
-/// One screen of the FOMOD wizard, already settled against the branch:
-/// plugin types, which steps are visible, and which options are locked.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FomodPluginDto {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub image: Option<String>,
-    /// `"required"`, `"optional"`, `"recommended"`, `"not-usable"` or `"could-be-usable"`.
-    pub type_name: String,
-    pub selected: bool,
-    pub locked: bool,
-    pub reason: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FomodGroupDto {
-    pub id: String,
-    pub name: String,
-    /// `"select-exactly-one"`, `"select-at-most-one"`, `"select-at-least-one"`,
-    /// `"select-any"` or `"select-all"`.
-    pub group_type: String,
-    /// French sentence when the group is visible and its rule is not met.
-    pub hint: Option<String>,
-    pub plugins: Vec<FomodPluginDto>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FomodStepDto {
-    pub id: String,
-    pub name: String,
-    pub visible: bool,
-    pub groups: Vec<FomodGroupDto>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FomodImageDto {
-    pub path: String,
-    pub show: bool,
-    pub height: Option<u32>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FomodModuleDto {
-    pub name: String,
-    pub image: Option<FomodImageDto>,
-    pub steps: Vec<FomodStepDto>,
-}
-
-fn group_type_id(t: fomod::GroupType) -> &'static str {
-    match t {
-        fomod::GroupType::SelectExactlyOne => "select-exactly-one",
-        fomod::GroupType::SelectAtMostOne => "select-at-most-one",
-        fomod::GroupType::SelectAtLeastOne => "select-at-least-one",
-        fomod::GroupType::SelectAny => "select-any",
-        fomod::GroupType::SelectAll => "select-all",
-    }
-}
-
-fn read_fomod_module(content_root: &str) -> Result<fomod::Module, String> {
-    let root = Path::new(content_root);
-    let config_path = fomod::find_module_config(root)
-        .ok_or_else(|| "fomod/ModuleConfig.xml introuvable dans l'archive".to_string())?;
-    fomod::read_module_config(&config_path)
-}
-
-/// Enabled mods and the game `Data/` folder, plus the executable version
-/// when it can be read. The database lock is held by the caller.
-fn fomod_branch(
-    core: &Core,
-    loadout_id: i64,
-) -> Result<(fomod::BranchSnapshot, Option<String>), String> {
-    let rows = loadout::entries(core, loadout_id).map_err(|e| e.to_string())?;
-    let mut enabled = Vec::new();
-    let mut disabled = Vec::new();
-    for row in rows {
-        if row.status != loadout::STATUS_INSTALLED {
-            continue;
-        }
-        if row.enabled {
-            enabled.push(row.source_path);
-        } else {
-            disabled.push(row.source_path);
-        }
-    }
-    let data_dir = resolve_slot(core, &SkyrimAdapter, "data_dir");
-    let version = super::launch::skyrim_install_paths(core)
-        .and_then(|(_, exe)| modlab_game_skyrim::skse::read_exe_version(&exe))
-        .map(|version| {
-            format!(
-                "{}.{}.{}.{}",
-                version.major, version.minor, version.build, version.revision
-            )
-        });
-    Ok((
-        fomod::BranchSnapshot::new(data_dir, enabled, disabled),
-        version,
-    ))
-}
-
-fn branch_file_state(
-    snapshot: &fomod::BranchSnapshot,
-    file: &str,
-) -> modlab_core::game_adapter::BranchFileState {
-    match snapshot.state(file) {
-        fomod::FileState::Active => modlab_core::game_adapter::BranchFileState::Active,
-        fomod::FileState::Inactive => modlab_core::game_adapter::BranchFileState::Inactive,
-        fomod::FileState::Missing => modlab_core::game_adapter::BranchFileState::Missing,
-    }
-}
-
-fn module_dto(module: &fomod::Module, view: &fomod::View) -> FomodModuleDto {
-    FomodModuleDto {
-        name: module.name.clone(),
-        image: module.image.as_ref().map(|image| FomodImageDto {
-            path: image.path.clone(),
-            show: image.show,
-            height: image.height,
-        }),
-        steps: module
-            .steps
-            .iter()
-            .map(|step| FomodStepDto {
-                id: step.id.clone(),
-                name: step.name.clone(),
-                visible: view
-                    .steps
-                    .iter()
-                    .find(|item| item.id == step.id)
-                    .is_some_and(|item| item.visible),
-                groups: step
-                    .groups
-                    .iter()
-                    .map(|group| FomodGroupDto {
-                        id: group.id.clone(),
-                        name: group.name.clone(),
-                        group_type: group_type_id(group.group_type).to_string(),
-                        hint: view
-                            .groups
-                            .iter()
-                            .find(|item| item.id == group.id)
-                            .and_then(|item| item.hint.clone()),
-                        plugins: group
-                            .plugins
-                            .iter()
-                            .map(|plugin| {
-                                let state = view.plugins.iter().find(|item| item.id == plugin.id);
-                                FomodPluginDto {
-                                    id: plugin.id.clone(),
-                                    name: plugin.name.clone(),
-                                    description: plugin.description.clone(),
-                                    image: plugin.image.clone(),
-                                    type_name: state
-                                        .map(|item| item.type_name.as_str())
-                                        .unwrap_or("optional")
-                                        .to_string(),
-                                    selected: state.is_some_and(|item| item.selected),
-                                    locked: state.is_some_and(|item| item.locked),
-                                    reason: state.and_then(|item| item.reason.clone()),
-                                }
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-            })
-            .collect(),
-    }
-}
-
-fn present_fomod(
-    content_root: &str,
-    picked: &[String],
-    snapshot: &fomod::BranchSnapshot,
-    version: &Option<String>,
-    mode: fomod::SelectionMode,
-) -> Result<FomodModuleDto, String> {
-    let module = read_fomod_module(content_root)?;
-    let env = fomod::FomodEnv {
-        file_state: &|file| snapshot.state(file),
-        game_version: version.as_deref(),
-    };
-    let view = fomod::evaluate(&module, picked, &env, mode);
-    Ok(module_dto(&module, &view))
-}
-
-fn fomod_context(
-    state: &AppState,
-    loadout_id: i64,
-) -> Result<(fomod::BranchSnapshot, Option<String>), String> {
-    let core = state.core.lock().map_err(|e| e.to_string())?;
-    fomod_branch(&core, loadout_id)
 }
 
 /// What the wizard asks, for a `content_root` `inspect_archived_mod` already
@@ -890,17 +550,18 @@ fn fomod_context(
 #[tauri::command]
 pub(crate) async fn get_fomod_module(
     app: tauri::AppHandle,
+    mod_id: i64,
     content_root: String,
     loadout_id: i64,
 ) -> Result<FomodModuleDto, String> {
     off_ui(move || {
         let state = app.state::<AppState>();
-        let (snapshot, version) = fomod_context(&state, loadout_id)?;
         present_fomod(
+            &state,
+            mod_id,
             &content_root,
+            loadout_id,
             &[],
-            &snapshot,
-            &version,
             fomod::SelectionMode::Defaults,
         )
     })
@@ -911,36 +572,56 @@ pub(crate) async fn get_fomod_module(
 #[tauri::command]
 pub(crate) async fn preview_fomod(
     app: tauri::AppHandle,
+    mod_id: i64,
     content_root: String,
     loadout_id: i64,
     picked: Vec<String>,
 ) -> Result<FomodModuleDto, String> {
     off_ui(move || {
         let state = app.state::<AppState>();
-        let (snapshot, version) = fomod_context(&state, loadout_id)?;
         present_fomod(
+            &state,
+            mod_id,
             &content_root,
+            loadout_id,
             &picked,
-            &snapshot,
-            &version,
             fomod::SelectionMode::Strict,
         )
     })
     .await
 }
 
+fn present_fomod(
+    state: &AppState,
+    mod_id: i64,
+    content_root: &str,
+    loadout_id: i64,
+    picked: &[String],
+    mode: fomod::SelectionMode,
+) -> Result<FomodModuleDto, String> {
+    let root = Path::new(content_root);
+    install_flow::ensure_under_staging(&state.data_root, mod_id, root, None)?;
+    let branch = {
+        let core = state.core.lock().map_err(|e| e.to_string())?;
+        fomod_branch(&core, loadout_id)?
+    };
+    branch.present(root, picked, mode)
+}
+
 /// One image from the extracted archive, as a data URL. The path has to
-/// resolve inside that archive, and the archive has to sit under staging.
+/// resolve inside that archive, and the archive has to be this mod's own
+/// temporary folder.
 #[tauri::command]
 pub(crate) async fn fomod_image(
     app: tauri::AppHandle,
+    mod_id: i64,
     content_root: String,
     path: String,
 ) -> Result<Option<String>, String> {
     off_ui(move || {
         let state = app.state::<AppState>();
         let root = PathBuf::from(&content_root);
-        ensure_under_staging(&state.data_root, &root)?;
+        install_flow::ensure_under_staging(&state.data_root, mod_id, &root, None)?;
         match fomod::read_fomod_image(&root, &path) {
             Ok(bytes) => Ok(Some(fomod::image_data_url(&bytes, &path))),
             Err(err) if image_refusal(&err) => Err(err),
@@ -948,22 +629,6 @@ pub(crate) async fn fomod_image(
         }
     })
     .await
-}
-
-fn ensure_under_staging(data_root: &Path, content_root: &Path) -> Result<(), String> {
-    let staging = fs_canonicalize(&data_root.join("staging"))
-        .map_err(|_| "dossier de staging introuvable".to_string())?;
-    let content =
-        fs_canonicalize(content_root).map_err(|_| "archive extraite introuvable".to_string())?;
-    if content.starts_with(&staging) {
-        Ok(())
-    } else {
-        Err("chemin d'image refusé".to_string())
-    }
-}
-
-fn fs_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
-    std::fs::canonicalize(path)
 }
 
 fn image_refusal(err: &str) -> bool {
@@ -986,11 +651,14 @@ pub(crate) async fn install_fomod(
     off_ui(move || {
         let state = app.state::<AppState>();
         let _busy = state.claim_mod(mod_id)?;
-        let prepared = prepare_for(&state, mod_id, loadout_id, &content_root, &picked, true)?;
-        finish_install(&state, mod_id, loadout_id, prepared)
+        run_install(&state, mod_id, loadout_id, &content_root, &picked, true)
     })
     .await
 }
+
+#[cfg(test)]
+#[path = "mods_install_tests.rs"]
+mod install_tests;
 
 #[cfg(test)]
 mod tests {

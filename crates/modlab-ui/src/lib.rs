@@ -436,13 +436,6 @@ pub(crate) fn enrich_mod_file(core: &Core, loadout_id: i64, mod_id: i64) -> Resu
     refresh_mod_metadata(core, loadout_id, mod_id)
 }
 
-/// After a successful install: sizes and dates only. Archive walks and
-/// category resolution wait for branch hydration (`get_shell_snapshot` with
-/// `hydrate_metadata: true`, or an explicit `refresh_mod_metadata` call).
-pub(crate) fn refresh_mod_metadata_after_install(core: &Core, mod_id: i64) -> Result<(), String> {
-    modlab_core::mod_measure::refresh_one(core, mod_id).map_err(|e| e.to_string())
-}
-
 /// Replay the local metadata layers on one mod. Safe to call more than once.
 pub(crate) fn refresh_mod_metadata(
     core: &Core,

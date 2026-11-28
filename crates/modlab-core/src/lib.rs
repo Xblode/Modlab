@@ -27,6 +27,7 @@ pub mod game_adapter;
 pub mod game_locations;
 pub mod game_paths;
 pub mod install;
+pub mod install_flow;
 pub mod instance_root;
 pub mod loadout;
 pub mod mod_config;

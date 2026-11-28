@@ -8,6 +8,7 @@ pub mod categories;
 mod dependencies;
 pub mod engine;
 pub mod fomod;
+pub mod fomod_wizard;
 pub mod graphics;
 pub mod installer;
 pub mod mo2;

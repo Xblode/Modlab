@@ -172,6 +172,55 @@ pub fn ensure_instance_dirs(
     instance_dirs(core, adapter, instance_id, slot_ids).map(Some)
 }
 
+/// Where an install for this branch should write, after the per-instance
+/// folder exists and a human override has been applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallTarget {
+    pub instance_root: PathBuf,
+    pub mods_dir: PathBuf,
+    pub resource_packs: PathBuf,
+    pub shader_packs: PathBuf,
+}
+
+/// The install target of a branch, creating the instance folder when it has
+/// none yet. `None` when the game keeps a shared install.
+pub fn install_target(
+    core: &Core,
+    registry: &AdapterRegistry,
+    data_root: &Path,
+    loadout_id: i64,
+) -> Result<Option<InstallTarget>> {
+    let branch = loadout::list(core)?
+        .into_iter()
+        .find(|branch| branch.id == loadout_id)
+        .ok_or_else(|| CoreError::Message(format!("branche {loadout_id} introuvable")))?;
+    let adapter = registry
+        .get(&branch.game_id)
+        .ok_or_else(|| CoreError::Message(format!("jeu inconnu : {}", branch.game_id)))?;
+    let Some(dirs) = ensure_instance_dirs(
+        core,
+        data_root,
+        adapter,
+        branch.instance_id,
+        &["mods_dir", "resourcepacks", "shaderpacks"],
+    )?
+    else {
+        return Ok(None);
+    };
+    let missing = || CoreError::Message("dossier d'instance absent".to_string());
+    let dir = |slot: &str| {
+        dirs.slot(slot)
+            .and_then(|fused| fused.effective.clone())
+            .ok_or_else(missing)
+    };
+    Ok(Some(InstallTarget {
+        instance_root: dirs.root.effective.clone().ok_or_else(missing)?,
+        mods_dir: dir("mods_dir")?,
+        resource_packs: dir("resourcepacks")?,
+        shader_packs: dir("shaderpacks")?,
+    }))
+}
+
 /// One instance the start-up backfill could not give a folder to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackfillFailure {

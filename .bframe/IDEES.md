@@ -50,6 +50,10 @@ Une ligne datée par idée, sous son sujet. Une idée n'est pas une décision. L
 - 2026-09-15 : Migration guidée depuis MO2 / Vortex / Prism, jamais destructive, ancien outil utilisable en parallèle. (B17)
 - 2026-09-14 : « Pourquoi ce fichier ? » : clic droit sur un fichier du jeu → mod, archive, révision, qui l'écrase. (P2)
 - 2026-09-14 : Détecter les fichiers « fantômes » du dossier du jeu et proposer de les adopter. (P12)
+- 2026-11-28 : Jamais deux fois la même archive dans les téléchargements (ex. `Better-Leaves-9.6.zip` et `Better-Leaves-9.6 (2).zip`) ; une archive est partagée par toutes les instances qui l'utilisent, pas retéléchargée pour une 2ᵉ instance, et pas supprimée tant qu'une autre instance s'en sert. Ne jamais doubler l'espace disque (un modpack Skyrim fait 50 à 100 Go). Même fonctionnement pour tous les jeux.
+- 2026-11-28 : Libérer de l'espace : supprimer l'archive dès l'installation, ou bouton « supprimer les archives de cette instance » quand l'instance est stable (utile pour Skyrim, où le mod est extrait). On garde la trace du mod et son lien pour le retélécharger.
+- 2026-11-28 : Un dossier de téléchargements unique pour toutes les instances, toutes versions, avec à terme un historique des versions d'un mod.
+- 2026-11-28 : Les mêmes mots pour tous les jeux : Installer, Activer/Désactiver, Désinstaller (retour à l'archive), Supprimer (le mod et son archive). Pour Minecraft, « Installer » met le fichier dans l'instance, sans extraction.
 - 2026-09-14 : Page mod façon README GitHub : image Nexus, description, changelog, mes notes, mes choix FOMOD. (P1)
 
 ## Métadonnées
@@ -94,6 +98,7 @@ Une ligne datée par idée, sous son sujet. Une idée n'est pas une décision. L
 
 ## Minecraft
 
+- 2026-11-28 : Un pack de textures ou de shaders va directement dans Packs & shaders, dès le téléchargement et à l'installation ; aujourd'hui il passe par `mods/`.
 - 2026-09-15 : Une branche par serveur : mods du modpack, version de Java, RAM et JVM par branche. (B16)
 
 ## Table des mods

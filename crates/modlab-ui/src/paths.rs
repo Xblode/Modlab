@@ -4,8 +4,8 @@
 //! the install target the other commands ask for.
 
 use modlab_core::game_locations::{self, GamePathsDto};
-use modlab_core::{instance_root, loadout, Core};
-use std::path::{Path, PathBuf};
+use modlab_core::{instance_root, Core};
+use std::path::Path;
 
 use crate::registry;
 
@@ -22,51 +22,18 @@ pub fn game_paths(
         .map_err(|e| e.to_string())
 }
 
-/// Where an install for this branch should write, after the per-instance
-/// folder exists and a human override has been applied. `None` when the
-/// game keeps a shared install.
-pub(crate) struct InstallTarget {
-    pub instance_root: PathBuf,
-    pub mods_dir: PathBuf,
-    pub resource_packs: PathBuf,
-    pub shader_packs: PathBuf,
-}
+pub(crate) use modlab_core::instance_root::InstallTarget;
 
+/// Where an install for this branch should write (the Core works it out and
+/// creates the instance folder when it has none). `None` when the game keeps
+/// a shared install.
 pub(crate) fn install_target_for_loadout(
     core: &Core,
     data_root: &Path,
     loadout_id: i64,
 ) -> Result<Option<InstallTarget>, String> {
-    let branch = loadout::list(core)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|branch| branch.id == loadout_id)
-        .ok_or_else(|| format!("branche {loadout_id} introuvable"))?;
-    let adapter = crate::adapter_by_id(&branch.game_id)
-        .ok_or_else(|| format!("jeu inconnu : {}", branch.game_id))?;
-    let Some(dirs) = instance_root::ensure_instance_dirs(
-        core,
-        data_root,
-        adapter,
-        branch.instance_id,
-        &["mods_dir", "resourcepacks", "shaderpacks"],
-    )
-    .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
-    let missing = || "dossier d'instance absent".to_string();
-    let dir = |slot: &str| {
-        dirs.slot(slot)
-            .and_then(|fused| fused.effective.clone())
-            .ok_or_else(missing)
-    };
-    Ok(Some(InstallTarget {
-        instance_root: dirs.root.effective.clone().ok_or_else(missing)?,
-        mods_dir: dir("mods_dir")?,
-        resource_packs: dir("resourcepacks")?,
-        shader_packs: dir("shaderpacks")?,
-    }))
+    instance_root::install_target(core, registry(), data_root, loadout_id)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -74,7 +41,9 @@ mod tests {
     use super::*;
     use crate::downloads;
     use modlab_core::game_locations::{PathOrigin, PathUpdate};
+    use modlab_core::loadout;
     use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn game_paths_for(

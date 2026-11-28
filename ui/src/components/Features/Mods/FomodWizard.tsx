@@ -17,11 +17,13 @@ import { Button, Checkbox, Dialog, Radio } from "../../ui";
  * the latest view and sends back the checked plugin ids.
  */
 export function FomodWizard({
+  modId,
   contentRoot,
   loadoutId,
   onInstall,
   onClose,
 }: {
+  modId: number;
   contentRoot: string;
   loadoutId: number;
   onInstall: (picked: string[]) => Promise<void>;
@@ -58,7 +60,7 @@ export function FomodWizard({
   useEffect(() => {
     const mine = ++ticket.current;
     setLoadError(null);
-    getFomodModule(contentRoot, loadoutId)
+    getFomodModule(modId, contentRoot, loadoutId)
       .then((view) => {
         if (mine !== ticket.current) return;
         applyView(view);
@@ -71,7 +73,7 @@ export function FomodWizard({
     };
     // The archive and the branch identify the wizard. A new pair starts over.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contentRoot, loadoutId]);
+  }, [modId, contentRoot, loadoutId]);
 
   const visibleSteps = module?.steps.filter((step) => step.visible) ?? [];
   const onSummary = phase === "summary" || (module != null && visibleSteps.length === 0);
@@ -94,7 +96,7 @@ export function FomodWizard({
     const mine = ++ticket.current;
     setBusy(true);
     setSyncError(null);
-    previewFomod(contentRoot, loadoutId, ids)
+    previewFomod(modId, contentRoot, loadoutId, ids)
       .then((view) => {
         if (mine !== ticket.current) return;
         applyView(view);
@@ -226,8 +228,8 @@ export function FomodWizard({
 
   const shown = shownPlugin(step, hoverId, cursor);
   const headerPath = module?.image?.show ? module.image.path : null;
-  const headerUrl = useArchiveImage(contentRoot, headerPath);
-  const previewUrl = useArchiveImage(contentRoot, shown?.image ?? null);
+  const headerUrl = useArchiveImage(modId, contentRoot, headerPath);
+  const previewUrl = useArchiveImage(modId, contentRoot, shown?.image ?? null);
   const showSteps = Boolean(module && !loadError);
   const canGoBack = showSteps && !installing && (onSummary ? visibleSteps.length > 0 : stepIndex > 0);
 
@@ -606,7 +608,7 @@ function shownPlugin(step: FomodStep | null, hoverId: string | null, cursor: str
   return step.groups[0]?.plugins[0] ?? null;
 }
 
-function useArchiveImage(contentRoot: string, path: string | null): string | null {
+function useArchiveImage(modId: number, contentRoot: string, path: string | null): string | null {
   const [url, setUrl] = useState<string | null>(null);
   const cache = useRef(new Map<string, string | null>());
   useEffect(() => {
@@ -620,7 +622,7 @@ function useArchiveImage(contentRoot: string, path: string | null): string | nul
       return;
     }
     let cancel = false;
-    fomodImage(contentRoot, path)
+    fomodImage(modId, contentRoot, path)
       .then((value) => {
         cache.current.set(path, value);
         if (!cancel) setUrl(value);
@@ -632,6 +634,6 @@ function useArchiveImage(contentRoot: string, path: string | null): string | nul
     return () => {
       cancel = true;
     };
-  }, [contentRoot, path]);
+  }, [modId, contentRoot, path]);
   return url;
 }

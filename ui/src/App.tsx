@@ -580,6 +580,7 @@ export default function App() {
           ) : null}
           {mods.fomodTarget && session.activeLoadout ? (
             <FomodWizard
+              modId={mods.fomodTarget.modId}
               contentRoot={mods.fomodTarget.contentRoot}
               loadoutId={session.activeLoadout.id}
               onInstall={mods.finishFomodInstall}

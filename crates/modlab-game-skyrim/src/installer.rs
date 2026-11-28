@@ -298,7 +298,7 @@ pub fn stage_archived(
     })
 }
 
-/// What [`install_archived`] needs besides the archive path. Computed from
+/// What an install of an archive needs besides the archive path. Computed from
 /// the content root (a directory listing) and the archive row — no copy.
 pub struct ArchivedInstallPlan {
     pub keep_game_root: bool,
@@ -348,39 +348,6 @@ pub fn prepare_archived_tree(
     .map_err(|e| e.to_string())
 }
 
-/// Place `content_root` into `dest` and mark the mod installed.
-///
-/// The new tree is built beside `dest` and renamed into place. The previous
-/// folder, if any, goes to the trash. A failure restores both the folder
-/// and the database row.
-pub fn install_archived(
-    core: &modlab_core::Core,
-    data_root: &Path,
-    loadout_id: i64,
-    mod_id: i64,
-    content_root: &Path,
-    dest: &Path,
-) -> Result<(), String> {
-    let pending = modlab_core::download::archived_mod(core, mod_id).map_err(|e| e.to_string())?;
-    // The engine mod is told by its content (a loader exe at the content
-    // root), never by its name. The inner folder name is read first:
-    // `place_content` renames that directory and the version in it would
-    // otherwise be lost.
-    let plan = archived_install_plan(&pending, content_root);
-    let swap = prepare_archived_tree(data_root, content_root, dest, plan.keep_game_root)?;
-    modlab_core::install::commit_prepared_install(
-        core,
-        loadout_id,
-        mod_id,
-        dest,
-        plan.adjustments,
-        swap,
-    )
-    .map_err(|e| e.to_string())?;
-    discard_staging(data_root, mod_id);
-    Ok(())
-}
-
 fn checked_fomod_files(
     content_root: &Path,
     picked: &[String],
@@ -425,41 +392,6 @@ pub fn prepare_fomod_tree(
         Ok(())
     })
     .map_err(|e| e.to_string())
-}
-
-/// Copy the FOMOD files the wizard picked into `dest`, after re-checking
-/// each group's rules. Same rollback as [`install_archived`].
-#[allow(clippy::too_many_arguments)]
-pub fn install_fomod(
-    core: &modlab_core::Core,
-    data_root: &Path,
-    loadout_id: i64,
-    mod_id: i64,
-    content_root: &Path,
-    picked: &[String],
-    dest: &Path,
-    env: &crate::fomod::FomodEnv<'_>,
-) -> Result<(), String> {
-    modlab_core::download::archived_mod(core, mod_id).map_err(|e| e.to_string())?;
-    let swap = prepare_fomod_tree(data_root, content_root, picked, dest, env)?;
-    modlab_core::install::commit_prepared_install(
-        core,
-        loadout_id,
-        mod_id,
-        dest,
-        modlab_core::install::InstallAdjustments::default(),
-        swap,
-    )
-    .map_err(|e| e.to_string())?;
-    discard_staging(data_root, mod_id);
-    Ok(())
-}
-
-pub fn discard_staging(data_root: &Path, mod_id: i64) {
-    let staging = data_root.join("staging").join(mod_id.to_string());
-    if staging.exists() {
-        let _ = modlab_core::files::move_to_trash(data_root, &staging);
-    }
 }
 
 #[cfg(test)]
@@ -731,67 +663,6 @@ mod tests {
             detected.content_root.join("skse64_loader.exe").is_file(),
             "resolved content root should be where the loader actually is: {}",
             detected.content_root.display()
-        );
-    }
-
-    #[test]
-    fn install_failure_leaves_the_game_tree_and_uninstall_keeps_the_files() {
-        let root = tempfile::tempdir().unwrap();
-        let game = root.path().join("Game").join("Data");
-        fs::create_dir_all(&game).unwrap();
-        fs::write(game.join("Skyrim.esm"), b"VANILLA").unwrap();
-
-        let content = root.path().join("content");
-        fs::create_dir_all(content.join("meshes")).unwrap();
-        fs::write(content.join("meshes").join("a.nif"), b"mesh").unwrap();
-        let archive = root.path().join("mod.zip");
-        fs::write(&archive, b"archive").unwrap();
-
-        let core = modlab_core::Core::open_in_memory().unwrap();
-        let loadout = modlab_core::loadout::create(&core, "skyrimse", "Test").unwrap();
-        let download_id = modlab_core::download::capture(
-            &core,
-            "https://example.test/mod.zip",
-            "mod.zip",
-            &archive,
-            None,
-        )
-        .unwrap()
-        .id();
-        let mod_id =
-            modlab_core::download::attach_to_loadout(&core, download_id, loadout.id, None).unwrap();
-        let dest = root.path().join("mods").join(mod_id.to_string());
-
-        let missing = root.path().join("missing-content");
-        let err = install_archived(&core, root.path(), loadout.id, mod_id, &missing, &dest);
-        assert!(err.is_err(), "{err:?}");
-        assert!(!dest.exists(), "a failed install leaves no partial folder");
-        assert_eq!(fs::read(game.join("Skyrim.esm")).unwrap(), b"VANILLA");
-        assert_eq!(
-            modlab_core::loadout::entries(&core, loadout.id).unwrap()[0].status,
-            modlab_core::loadout::STATUS_ARCHIVED
-        );
-
-        install_archived(&core, root.path(), loadout.id, mod_id, &content, &dest).unwrap();
-        assert_eq!(
-            fs::read(dest.join("meshes").join("a.nif")).unwrap(),
-            b"mesh"
-        );
-        assert_eq!(fs::read(game.join("Skyrim.esm")).unwrap(), b"VANILLA");
-
-        let trashed =
-            modlab_core::install::uninstall_mod(&core, root.path(), loadout.id, mod_id, &dest)
-                .unwrap()
-                .expect("extracted files moved to the trash");
-        assert!(!dest.exists());
-        assert_eq!(
-            fs::read(trashed.join("meshes").join("a.nif")).unwrap(),
-            b"mesh"
-        );
-        assert_eq!(fs::read(game.join("Skyrim.esm")).unwrap(), b"VANILLA");
-        assert_eq!(
-            modlab_core::loadout::entries(&core, loadout.id).unwrap()[0].status,
-            modlab_core::loadout::STATUS_ARCHIVED
         );
     }
 

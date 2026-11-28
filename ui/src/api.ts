@@ -813,28 +813,37 @@ export type FomodStep = { id: string; name: string; visible: boolean; groups: Fo
 export type FomodImage = { path: string; show: boolean; height: number | null };
 export type FomodModule = { name: string; image: FomodImage | null; steps: FomodStep[] };
 
-export async function getFomodModule(contentRoot: string, loadoutId: number): Promise<FomodModule> {
+export async function getFomodModule(
+  modId: number,
+  contentRoot: string,
+  loadoutId: number,
+): Promise<FomodModule> {
   if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<FomodModule>("get_fomod_module", { contentRoot, loadoutId });
+  return invoke<FomodModule>("get_fomod_module", { modId, contentRoot, loadoutId });
 }
 
 /** Re-settle the same screen after a tick. Recommended options are not put back. */
 export async function previewFomod(
+  modId: number,
   contentRoot: string,
   loadoutId: number,
   picked: string[],
 ): Promise<FomodModule> {
   if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<FomodModule>("preview_fomod", { contentRoot, loadoutId, picked });
+  return invoke<FomodModule>("preview_fomod", { modId, contentRoot, loadoutId, picked });
 }
 
 /** Image bytes from the extracted archive, as a data URL. `null` when there is none. */
-export async function fomodImage(contentRoot: string, path: string): Promise<string | null> {
+export async function fomodImage(
+  modId: number,
+  contentRoot: string,
+  path: string,
+): Promise<string | null> {
   if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<string | null>("fomod_image", { contentRoot, path });
+  return invoke<string | null>("fomod_image", { modId, contentRoot, path });
 }
 
 /** `picked` is every plugin id the wizard's answers checked. */

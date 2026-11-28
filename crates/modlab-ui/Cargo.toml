@@ -44,6 +44,7 @@ windows = { version = "=0.62.2", features = [
 [dev-dependencies]
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+zip = { workspace = true }
 
 [features]
 # Ships the llama.cpp inference backend (ADR 0004) — off by default because it
