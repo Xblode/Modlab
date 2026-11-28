@@ -8,6 +8,7 @@ description = "The Skyrim Game Adapter — everything Bethesda-modding-specific 
 [dependencies]
 modlab-core = { path = "../modlab-core" }
 thiserror = { workspace = true }
+serde = { workspace = true }
 roxmltree = "0.20"
 # Header-only reader for .esp/.esm/.esl (flags + masters) — the same crate LOOT
 # uses; see `plugins.rs` for why it is used instead of a hand-written parser.
@@ -26,3 +27,4 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 tempfile = { workspace = true }
+serde_json = { workspace = true }

@@ -15,9 +15,12 @@
 
 use std::fs;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+
+use serde::Serialize;
 
 use crate::conflicts::list_files_relative;
+use crate::loadout::LoadoutEntryRow;
 
 /// Largest file whose bytes are returned for a read-only preview.
 pub const MAX_CONFIG_PREVIEW_BYTES: u64 = 64 * 1024;
@@ -25,7 +28,8 @@ pub const MAX_CONFIG_PREVIEW_BYTES: u64 = 64 * 1024;
 const CONFIG_EXTENSIONS: &[&str] = &["ini", "toml", "cfg", "json", "yaml", "yml"];
 
 /// One config file found under a mod folder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModConfigFile {
     /// File name only.
     pub name: String,
@@ -47,6 +51,46 @@ pub fn is_config_file(path: &Path) -> bool {
                 .iter()
                 .any(|want| ext.eq_ignore_ascii_case(want))
         })
+}
+
+/// Directory whose files this mod actually placed.
+///
+/// `source_path` wins when it is a directory: that is the tree the install
+/// recorded (an archive extracted into `mods/<id>`, or an MO2 folder left
+/// where it was). A path that is not a directory, typically the archive
+/// itself before extraction, falls back to `extracted_tree` (`mods/<id>`)
+/// when that folder exists. There is no per-file manifest in the database,
+/// and deployment does not copy these files into the game directory, so
+/// neither the game `Data/` folder nor a deployed view is scanned.
+#[must_use]
+pub fn resolve_mod_tree(source_path: &Path, extracted_tree: &Path) -> Option<PathBuf> {
+    if source_path.is_dir() {
+        Some(source_path.to_path_buf())
+    } else if extracted_tree.is_dir() {
+        Some(extracted_tree.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Config files of one mod of a loadout, read from its own folder.
+///
+/// An unknown mod, an archive not yet extracted, or a folder with no config
+/// file gives an empty list, not an error. A folder that exists but cannot
+/// be read is an error.
+pub fn for_mod(
+    rows: &[LoadoutEntryRow],
+    data_root: &Path,
+    mod_id: i64,
+) -> io::Result<Vec<ModConfigFile>> {
+    let Some(row) = rows.iter().find(|row| row.mod_id == mod_id) else {
+        return Ok(Vec::new());
+    };
+    let extracted = crate::install::mod_dir(data_root, mod_id);
+    match resolve_mod_tree(&row.source_path, &extracted) {
+        Some(root) => list_mod_config_files(&root),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Config files directly under `root`, sorted by relative path.
@@ -207,5 +251,110 @@ mod tests {
         assert!(by_name("over.ini").text.is_none());
         assert!(by_name("bin.ini").text.is_none());
         assert_eq!(files.len(), 3);
+    }
+
+    fn row(mod_id: i64, source: &Path) -> LoadoutEntryRow {
+        LoadoutEntryRow {
+            mod_id,
+            name: format!("Mod {mod_id}"),
+            source_path: source.to_path_buf(),
+            enabled: true,
+            position: 0,
+            version: None,
+            status: crate::loadout::STATUS_INSTALLED.to_string(),
+            category: None,
+            archive_path: None,
+            source_host: None,
+            page_url: None,
+            game_versions: Vec::new(),
+            dependencies: Vec::new(),
+            loaders: Vec::new(),
+            category_raw: None,
+            category_nexus_id: None,
+            nexus_mod_id: None,
+            author: None,
+            website: None,
+            size_bytes: None,
+            installed_at: None,
+            downloaded_at: None,
+        }
+    }
+
+    #[test]
+    fn resolve_mod_tree_uses_the_installed_folder_then_the_extracted_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let installed = root.path().join("installed");
+        let extracted = root.path().join("mods").join("4");
+        fs::create_dir_all(&installed).unwrap();
+        fs::create_dir_all(&extracted).unwrap();
+        assert_eq!(
+            resolve_mod_tree(&installed, &extracted).as_deref(),
+            Some(installed.as_path())
+        );
+
+        let archive = root.path().join("SkyUI.7z");
+        fs::write(&archive, b"7z").unwrap();
+        assert_eq!(
+            resolve_mod_tree(&archive, &extracted).as_deref(),
+            Some(extracted.as_path())
+        );
+
+        let missing = root.path().join("nope");
+        let also_missing = root.path().join("mods").join("9");
+        assert!(resolve_mod_tree(&missing, &also_missing).is_none());
+    }
+
+    #[test]
+    fn for_mod_lists_the_config_of_the_right_mod_and_is_quiet_otherwise() {
+        let data_root = tempfile::tempdir().unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        fs::create_dir_all(installed.path().join("MCM")).unwrap();
+        fs::write(
+            installed.path().join("MCM/settings.ini"),
+            b"[a]
+b=1
+",
+        )
+        .unwrap();
+        fs::write(installed.path().join("readme.txt"), b"x").unwrap();
+        let archive = data_root.path().join("Mod.7z");
+        fs::write(&archive, b"7z").unwrap();
+        let rows = vec![row(1, installed.path()), row(2, &archive)];
+
+        let files = for_mod(&rows, data_root.path(), 1).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, "MCM/settings.ini");
+        assert_eq!(
+            files[0].text.as_deref(),
+            Some(
+                "[a]
+b=1
+"
+            )
+        );
+
+        assert!(for_mod(&rows, data_root.path(), 99).unwrap().is_empty());
+        assert!(
+            for_mod(&rows, data_root.path(), 2).unwrap().is_empty(),
+            "an archive never extracted has nothing to list"
+        );
+        // Once extracted into mods/<id>, the extracted tree is read instead.
+        let extracted = crate::install::mod_dir(data_root.path(), 2);
+        fs::create_dir_all(&extracted).unwrap();
+        fs::write(extracted.join("a.toml"), b"x = 1").unwrap();
+        assert_eq!(for_mod(&rows, data_root.path(), 2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn config_files_serialize_in_camel_case() {
+        let file = ModConfigFile {
+            name: "a.ini".into(),
+            relative_path: "MCM/a.ini".into(),
+            text: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&file).unwrap(),
+            serde_json::json!({"name": "a.ini", "relativePath": "MCM/a.ini", "text": null})
+        );
     }
 }

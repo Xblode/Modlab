@@ -6,6 +6,7 @@
 //! `modlab-game-skyrim`) provides that. The trait grows only when two
 //! adapters share a behaviour; a Skyrim-only rule never lands here.
 
+use crate::loadout::LoadoutEntryRow;
 use std::path::{Path, PathBuf};
 
 /// What's known about one detected game installation.
@@ -822,7 +823,7 @@ pub struct ModDependencyReport {
 /// archive differently: the shell calls the instance's adapter instead of
 /// a Skyrim function. Diagnosis and launch stay out until a second caller
 /// needs them.
-pub trait GameAdapter {
+pub trait GameAdapter: Send + Sync {
     /// Stable identifier for this adapter's game, e.g. `"skyrimse"`.
     fn id(&self) -> &'static str;
 
@@ -930,6 +931,16 @@ pub trait GameAdapter {
         _paths: &[SlotPath],
     ) -> Vec<ModDependencyReport> {
         Vec::new()
+    }
+
+    /// The rows as the game's file layer will really carry them. An engine
+    /// or loader mod that is partly copied for real and partly layered
+    /// virtually is reduced here to its virtual part (Skyrim: the script
+    /// extender keeps only its `Data\`). Conflicts, the merged file view
+    /// and plugin lists read these rows. The default is the rows as stored:
+    /// a game with no such split changes nothing.
+    fn virtual_rows(&self, rows: &[LoadoutEntryRow]) -> Vec<LoadoutEntryRow> {
+        rows.to_vec()
     }
 
     /// Unpack and classify an archive. The default refuses: a game with no

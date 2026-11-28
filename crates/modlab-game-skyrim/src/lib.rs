@@ -3,6 +3,7 @@
 //! that belongs in `modlab-core`. See .bframe/ARCHITECTURE.md.
 
 pub mod archive_meta;
+pub mod bsa;
 pub mod categories;
 mod dependencies;
 pub mod engine;
@@ -11,6 +12,7 @@ pub mod graphics;
 pub mod installer;
 pub mod mo2;
 pub mod plugins;
+pub mod saves;
 pub mod skse;
 pub mod tool_archive;
 #[cfg(windows)]
@@ -171,6 +173,13 @@ impl GameAdapter for SkyrimAdapter {
         Some(format!(
             "https://www.nexusmods.com/skyrimspecialedition/mods/{id}"
         ))
+    }
+
+    fn virtual_rows(
+        &self,
+        rows: &[modlab_core::loadout::LoadoutEntryRow],
+    ) -> Vec<modlab_core::loadout::LoadoutEntryRow> {
+        engine::virtual_rows(rows)
     }
 
     fn resolve_dependencies(

@@ -11,7 +11,8 @@ mod paths;
 mod source_page;
 
 use commands::launch::{skyrim_install_paths, SessionReportDto};
-use modlab_core::game_adapter::{fuse_path, GameAdapter, ToolClassifyQuery};
+use modlab_core::adapter_registry::AdapterRegistry;
+use modlab_core::game_adapter::{GameAdapter, ToolClassifyQuery};
 use modlab_core::{download, loadout, transaction, Core};
 use modlab_game_minecraft::MinecraftAdapter;
 use modlab_game_skyrim::SkyrimAdapter;
@@ -19,7 +20,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub struct AppState {
     core: Mutex<Core>,
@@ -241,29 +242,6 @@ pub struct ModRowDto {
     pub downloaded_at: Option<String>,
 }
 
-/// One mod's share of a loadout's file conflicts. `wins`/`loses` count the
-/// distinct paths this mod is involved in — the shape the Mods table needs to
-/// badge a row, without shipping every conflicting path across IPC.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModConflictsDto {
-    pub mod_id: i64,
-    pub name: String,
-    pub wins: i64,
-    pub loses: i64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoadoutConflictsDto {
-    pub mods: Vec<ModConflictsDto>,
-    /// Enabled mods whose folder could not be read, as `id: reason`.
-    ///
-    /// An empty `mods` list plus a non-empty `unreadable` list means "not
-    /// scanned", never "no conflict" — the UI must not conflate the two.
-    pub unreadable: Vec<String>,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellSnapshot {
@@ -275,42 +253,29 @@ pub struct ShellSnapshot {
     pub usvfs_dll: Option<String>,
 }
 
-/// Every Game Adapter this shell knows about — the one place that lists
-/// them, so `detect_games` and `game_path_slots` can never drift apart on
-/// which games exist.
-pub(crate) fn adapters() -> [&'static dyn GameAdapter; 2] {
-    [&SkyrimAdapter, &MinecraftAdapter]
+/// The registry of every Game Adapter this shell knows about: the one place
+/// that lists them, so `detect_games` and `game_path_slots` can never drift
+/// apart on which games exist. Built on first use, which is start-up (`run`).
+pub(crate) fn registry() -> &'static AdapterRegistry {
+    static REGISTRY: OnceLock<AdapterRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| AdapterRegistry::new(vec![&SkyrimAdapter, &MinecraftAdapter]))
 }
 
-/// One `PathSlot`'s effective value: a human override if the Core has one,
-/// else the adapter's own live detection. Every command that actually *uses*
-/// a path (launching the game, deploying mods) must go through this instead
-/// of calling adapter detection directly — otherwise an override set from
-/// Réglages → Jeux is silently ignored, which is exactly the bug that made
-/// `launch_skse` keep reporting the DLL as missing after it was overridden.
-pub(crate) fn resolve_slot(
-    core: &Core,
-    adapter: &dyn GameAdapter,
-    slot_id: &str,
-) -> Option<PathBuf> {
-    let detected = adapter
-        .path_slots()
-        .into_iter()
-        .find(|slot| slot.id == slot_id)
-        .and_then(|slot| slot.detected);
-    // A database error falls through to detection, same as before: a Réglages
-    // read must not hide a path the adapter can still see.
-    let override_path = core
-        .game_path_override(adapter.id(), slot_id)
-        .ok()
-        .flatten()
-        .map(PathBuf::from);
-    fuse_path(detected, override_path).effective
+pub(crate) fn adapters() -> &'static [&'static dyn GameAdapter] {
+    registry().all()
 }
+
+pub(crate) fn adapter_by_id(game_id: &str) -> Option<&'static dyn GameAdapter> {
+    registry().get(game_id)
+}
+
+/// A path slot's effective value: override, else detection. Every command
+/// that *uses* a path goes through it (see `modlab_core::game_paths`).
+pub(crate) use modlab_core::game_paths::resolve_slot;
 
 pub(crate) fn detect_games() -> Vec<DetectedGameDto> {
     adapters()
-        .into_iter()
+        .iter()
         .filter_map(|adapter| {
             let install = adapter.detect()?;
             let capabilities = adapter.capabilities();
@@ -342,10 +307,7 @@ fn backfill_instance_roots(core: &Core, data_root: &Path) -> Result<(), String> 
         if !seen.insert(branch.instance_id) {
             continue;
         }
-        let Some(adapter) = adapters()
-            .into_iter()
-            .find(|adapter| adapter.id() == branch.game_id)
-        else {
+        let Some(adapter) = crate::adapter_by_id(&branch.game_id) else {
             continue;
         };
         modlab_core::instance_root::ensure_instance_root(
@@ -584,17 +546,9 @@ pub(crate) fn adapter_for_loadout(
     core: &Core,
     loadout_id: i64,
 ) -> Result<Option<&'static dyn GameAdapter>, String> {
-    let game_id = loadout::list(core)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|branch| branch.id == loadout_id)
-        .map(|branch| branch.game_id);
-    let Some(game_id) = game_id else {
-        return Ok(None);
-    };
-    Ok(adapters()
-        .into_iter()
-        .find(|adapter| adapter.id() == game_id))
+    registry()
+        .for_loadout(core, loadout_id)
+        .map_err(|e| e.to_string())
 }
 
 /// After a file has landed, or when Info opens: filename, then the local

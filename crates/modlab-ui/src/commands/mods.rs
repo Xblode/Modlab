@@ -3,9 +3,11 @@ use crate::*;
 #[allow(unused_imports)]
 use modlab_ai::{diagnose, llm_phrase, rules_answer, LoadoutFacts, ModFact};
 #[allow(unused_imports)]
+use modlab_core::dependencies::{self, DependencyScan};
+#[allow(unused_imports)]
 use modlab_core::game_adapter::{
-    fuse_path, DependencyMod, GameAdapter, ModDependencyReport, PathKind, ResolvedDependency,
-    SlotPath, ToolClassifyQuery,
+    fuse_path, DependencyMod, GameAdapter, GameSection, ModDependencyReport, PathKind,
+    ResolvedDependency, SlotPath, ToolClassifyQuery,
 };
 #[allow(unused_imports)]
 use modlab_core::{conflicts, download, loadout, transaction, Core};
@@ -84,143 +86,31 @@ pub(crate) fn move_mods(
     entries_dto(&core, loadout_id)
 }
 
-/// The scan itself, split out from the command so it can be tested against a
-/// real (in-memory) Core plus real folders — the browser preview only ever
-/// exercises the UI's handling of the payload, never this path.
-fn conflicts_dto(rows: &[loadout::LoadoutEntryRow]) -> LoadoutConflictsDto {
-    let report = conflicts::report_for_entries(&virtually_deployed_rows(rows));
-    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
-    LoadoutConflictsDto {
-        mods: report
-            .mods
-            .into_iter()
-            .map(|m| ModConflictsDto {
-                mod_id: m.mod_id,
-                name: m.name,
-                wins: count(m.wins),
-                loses: count(m.loses),
-            })
-            .collect(),
-        unreadable: report
-            .unreadable
-            .into_iter()
-            .map(|(mod_id, why)| format!("{mod_id}: {why}"))
-            .collect(),
-    }
-}
-
-#[cfg(test)]
-fn loadout_conflicts(core: &Core, loadout_id: i64) -> Result<LoadoutConflictsDto, String> {
-    let rows = loadout::entries(core, loadout_id).map_err(|e| e.to_string())?;
-    Ok(conflicts_dto(&rows))
-}
-
 /// File walk of every enabled mod. The database lock is dropped before the
 /// walk, and the walk itself runs off the UI thread.
 #[tauri::command]
 pub(crate) async fn get_loadout_conflicts(
     app: tauri::AppHandle,
     loadout_id: i64,
-) -> Result<LoadoutConflictsDto, String> {
+) -> Result<conflicts::ConflictSummary, String> {
     off_ui(move || {
-        let state = app.state::<AppState>();
-        let rows = {
-            let core = state.core.lock().map_err(|e| e.to_string())?;
-            loadout::entries(&core, loadout_id).map_err(|e| e.to_string())?
-        };
-        Ok(conflicts_dto(&rows))
+        let rows = virtual_rows_of(&app, loadout_id)?;
+        Ok(conflicts::summary_for_entries(&rows))
     })
     .await
 }
 
-struct DependencyScan {
-    game_id: Option<String>,
-    rows: Vec<loadout::LoadoutEntryRow>,
-    /// `(mod id, url, file name)` for `classify_tool`. The database lock is
-    /// not held while those files are read.
-    captures: Vec<(Option<i64>, String, String)>,
-    overrides: Vec<(String, String)>,
-}
-
-fn dependency_scan(core: &Core, loadout_id: i64) -> Result<DependencyScan, String> {
-    let game_id = loadout::list(core)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|branch| branch.id == loadout_id)
-        .map(|branch| branch.game_id);
-    let rows = loadout::entries(core, loadout_id).map_err(|e| e.to_string())?;
-    let captures = download::list(core)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|item| (item.mod_id, item.url, item.file_name))
-        .collect();
-    let overrides = match &game_id {
-        Some(id) => core.game_path_overrides(id).unwrap_or_default(),
-        None => Vec::new(),
-    };
-    Ok(DependencyScan {
-        game_id,
-        rows,
-        captures,
-        overrides,
-    })
-}
-
-fn reports_from_scan(scan: DependencyScan) -> Vec<ModDependencyReport> {
-    let Some(game_id) = scan.game_id else {
-        return Vec::new();
-    };
-    let Some(adapter) = adapters()
-        .into_iter()
-        .find(|adapter| adapter.id() == game_id)
-    else {
-        return Vec::new();
-    };
-    let mods = scan
-        .rows
-        .iter()
-        .map(|row| {
-            let capture = scan
-                .captures
-                .iter()
-                .find(|(mod_id, _, _)| *mod_id == Some(row.mod_id));
-            let mark = adapter.classify_tool(&ToolClassifyQuery {
-                name: &row.name,
-                source_path: &row.source_path,
-                archive_path: row.archive_path.as_deref(),
-                stored_version: row.version.as_deref(),
-                source_url: capture.map(|(_, url, _)| url.as_str()).unwrap_or(""),
-                download_file_name: capture.map(|(_, _, name)| name.as_str()).unwrap_or(""),
-            });
-            DependencyMod {
-                mod_id: row.mod_id,
-                name: row.name.clone(),
-                source_path: row.source_path.clone(),
-                archive_path: row.archive_path.clone(),
-                enabled: row.enabled,
-                position: row.position,
-                tool: mark.map(|found| found.tool),
-                dependencies: row.dependencies.clone(),
-            }
-        })
-        .collect::<Vec<_>>();
-    let paths = adapter
-        .path_slots()
-        .into_iter()
-        .filter_map(|slot| {
-            let override_path = scan
-                .overrides
-                .iter()
-                .find(|(id, _)| id == slot.id)
-                .map(|(_, path)| PathBuf::from(path));
-            let path = fuse_path(slot.detected, override_path).effective?;
-            Some(SlotPath {
-                id: slot.id.to_string(),
-                path,
-            })
-        })
-        .collect::<Vec<_>>();
-    adapter.resolve_dependencies(&mods, &paths)
+/// The loadout's rows as the game will see them. The database lock is held
+/// only for the read.
+fn virtual_rows_of(
+    app: &tauri::AppHandle,
+    loadout_id: i64,
+) -> Result<Vec<loadout::LoadoutEntryRow>, String> {
+    let state = app.state::<AppState>();
+    let core = state.core.lock().map_err(|e| e.to_string())?;
+    registry()
+        .virtual_entries(&core, loadout_id)
+        .map_err(|e| e.to_string())
 }
 
 async fn dependency_reports(
@@ -231,9 +121,9 @@ async fn dependency_reports(
         let state = app.state::<AppState>();
         let scan = {
             let core = state.core.lock().map_err(|e| e.to_string())?;
-            dependency_scan(&core, loadout_id)?
+            DependencyScan::gather(&core, loadout_id).map_err(|e| e.to_string())?
         };
-        Ok(reports_from_scan(scan))
+        Ok(scan.resolve(registry()))
     })
     .await
 }
@@ -258,40 +148,7 @@ pub(crate) async fn mod_dependencies(
     mod_id: i64,
 ) -> Result<Vec<ResolvedDependency>, String> {
     let reports = dependency_reports(app, loadout_id).await?;
-    Ok(reports
-        .into_iter()
-        .find(|report| report.mod_id == mod_id)
-        .map(|report| report.dependencies)
-        .unwrap_or_default())
-}
-
-/// One config file that belongs to the selected mod. `text` is the file
-/// body when it is small UTF-8; otherwise the file is listed without a body.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModConfigFileDto {
-    pub name: String,
-    pub relative_path: String,
-    pub text: Option<String>,
-}
-
-/// Directory whose files this mod actually placed.
-///
-/// `source_path` wins when it is a directory: that is the tree the install
-/// recorded (an archive extracted into `mods/<id>`, or an MO2 folder left
-/// where it was). A path that is not a directory — typically the archive
-/// itself, before extraction — falls back to `extracted_tree` (`mods/<id>`)
-/// when that folder exists. There is no per-file manifest in the database,
-/// and deployment does not copy these files into the game directory, so
-/// neither the game `Data/` folder nor a deployed view is scanned.
-fn resolve_mod_tree(source_path: &Path, extracted_tree: &Path) -> Option<PathBuf> {
-    if source_path.is_dir() {
-        Some(source_path.to_path_buf())
-    } else if extracted_tree.is_dir() {
-        Some(extracted_tree.to_path_buf())
-    } else {
-        None
-    }
+    Ok(dependencies::for_mod(&reports, mod_id))
 }
 
 /// Config files of one mod, read from its own folder. Read-only.
@@ -303,82 +160,17 @@ pub(crate) async fn mod_config_files(
     app: tauri::AppHandle,
     loadout_id: i64,
     mod_id: i64,
-) -> Result<Vec<ModConfigFileDto>, String> {
+) -> Result<Vec<modlab_core::mod_config::ModConfigFile>, String> {
     off_ui(move || {
         let state = app.state::<AppState>();
-        let (source, extracted) = {
+        let rows = {
             let core = state.core.lock().map_err(|e| e.to_string())?;
-            let rows = loadout::entries(&core, loadout_id).map_err(|e| e.to_string())?;
-            let Some(row) = rows.iter().find(|r| r.mod_id == mod_id) else {
-                return Ok(Vec::new());
-            };
-            (
-                row.source_path.clone(),
-                state.data_root.join("mods").join(mod_id.to_string()),
-            )
+            loadout::entries(&core, loadout_id).map_err(|e| e.to_string())?
         };
-        let Some(root) = resolve_mod_tree(&source, &extracted) else {
-            return Ok(Vec::new());
-        };
-        let files = modlab_core::mod_config::list_mod_config_files(&root)
-            .map_err(|e| format!("lecture des fichiers de config : {e}"))?;
-        Ok(files
-            .into_iter()
-            .map(|file| ModConfigFileDto {
-                name: file.name,
-                relative_path: file.relative_path,
-                text: file.text,
-            })
-            .collect())
+        modlab_core::mod_config::for_mod(&rows, &state.data_root, mod_id)
+            .map_err(|e| format!("lecture des fichiers de config : {e}"))
     })
     .await
-}
-
-/// One resolved path in the merged view (Répertoire tab), or one plugin/
-/// archive file within it (Plugins/Archives tabs, filtered by extension).
-/// The Core's own "what the game would see in Data/" answer — computed the
-/// same way the conflict scan already is, just reporting every path
-/// instead of only the contested ones (`modlab_core::conflicts::merged_view`).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DirectoryEntryDto {
-    pub relative_path: String,
-    pub mod_id: i64,
-    pub mod_name: String,
-    pub contributor_count: i64,
-}
-
-fn merged_view_dto(core: &Core, loadout_id: i64) -> Result<Vec<DirectoryEntryDto>, String> {
-    let rows = loadout::entries(core, loadout_id).map_err(|e| e.to_string())?;
-    let mods: Vec<conflicts::ModFiles> = virtually_deployed_rows(&rows)
-        .iter()
-        .filter(|r| r.enabled)
-        .filter_map(|r| {
-            conflicts::list_files_relative(&r.source_path)
-                .ok()
-                .map(|files| conflicts::ModFiles {
-                    mod_id: r.mod_id,
-                    name: r.name.clone(),
-                    files,
-                })
-        })
-        .collect();
-    Ok(conflicts::merged_view(&mods)
-        .into_iter()
-        .map(|f| DirectoryEntryDto {
-            relative_path: f.relative_path.display().to_string(),
-            mod_id: f.winner_mod_id,
-            mod_name: f.winner_mod_name,
-            contributor_count: i64::try_from(f.contributor_count).unwrap_or(i64::MAX),
-        })
-        .collect())
-}
-
-fn has_extension(path: &str, extensions: &[&str]) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| extensions.iter().any(|want| e.eq_ignore_ascii_case(want)))
 }
 
 /// The Répertoire tab: every path the enabled mods provide, resolved to
@@ -388,98 +180,19 @@ fn has_extension(path: &str, extensions: &[&str]) -> bool {
 pub(crate) fn loadout_directory(
     state: State<AppState>,
     loadout_id: i64,
-) -> Result<Vec<DirectoryEntryDto>, String> {
+) -> Result<Vec<conflicts::DirectoryEntry>, String> {
     let core = state.core.lock().map_err(|e| e.to_string())?;
-    merged_view_dto(&core, loadout_id)
+    let rows = registry()
+        .virtual_entries(&core, loadout_id)
+        .map_err(|e| e.to_string())?;
+    Ok(conflicts::merged_view_for_entries(&rows))
 }
 
-/// One row of the Plugins tab: a plugin at its real place in the load order.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginRowDto {
-    pub file_name: String,
-    pub official: bool,
-    /// `None` for a plugin that comes from the game's own `Data/` folder.
-    pub mod_id: Option<i64>,
-    pub mod_name: Option<String>,
-    pub contributor_count: usize,
-    pub master: bool,
-    pub light: bool,
-    pub active: bool,
-    pub missing_masters: Vec<String>,
-    pub readable: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginIssueDto {
-    /// Stable code (`IssueKind::code`); the UI words it in French.
-    pub kind: &'static str,
-    pub plugin: String,
-    pub detail: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginsViewDto {
-    pub plugins: Vec<PluginRowDto>,
-    pub issues: Vec<PluginIssueDto>,
-    pub active_full: usize,
-    pub active_light: usize,
-    pub full_limit: usize,
-    pub light_limit: usize,
-}
-
-/// What the real game install contributes to the load order, honouring the
-/// Réglages → Jeux overrides like every other path lookup.
-fn skyrim_game_context(core: &Core) -> plugins::GameContext {
-    plugins::GameContext {
-        install_root: resolve_slot(core, &SkyrimAdapter, "root"),
-        data_dir: resolve_slot(core, &SkyrimAdapter, "data_dir"),
-    }
-}
-
-fn plugins_view_dto(order: &plugins::LoadOrder) -> PluginsViewDto {
-    let (active_full, active_light) = order.active_counts();
-    PluginsViewDto {
-        plugins: order
-            .entries
-            .iter()
-            .map(|e| {
-                let (mod_id, mod_name) = match &e.source {
-                    plugins::PluginSource::Mod { mod_id, mod_name } => {
-                        (Some(*mod_id), Some(mod_name.clone()))
-                    }
-                    plugins::PluginSource::GameData => (None, None),
-                };
-                PluginRowDto {
-                    file_name: e.file_name.clone(),
-                    official: e.official,
-                    mod_id,
-                    mod_name,
-                    contributor_count: e.contributors,
-                    master: e.master,
-                    light: e.light,
-                    active: e.active,
-                    missing_masters: e.missing_masters.clone(),
-                    readable: e.readable,
-                }
-            })
-            .collect(),
-        issues: order
-            .issues
-            .iter()
-            .map(|i| PluginIssueDto {
-                kind: i.kind.code(),
-                plugin: i.plugin.clone(),
-                detail: i.detail.clone(),
-            })
-            .collect(),
-        active_full,
-        active_light,
-        full_limit: plugins::MAX_FULL_PLUGINS,
-        light_limit: plugins::MAX_LIGHT_PLUGINS,
-    }
+/// Whether the branch's game declares this page. A page that belongs to
+/// one game answers with an empty list for a branch of another game.
+fn has_page(core: &Core, loadout_id: i64, section: GameSection) -> Result<bool, String> {
+    Ok(adapter_for_loadout(core, loadout_id)?
+        .is_some_and(|adapter| adapter.capabilities().sections.contains(&section)))
 }
 
 /// The Plugins tab: the load order ModLab will hand the game at launch —
@@ -490,79 +203,45 @@ fn plugins_view_dto(order: &plugins::LoadOrder) -> PluginsViewDto {
 pub(crate) fn loadout_plugins(
     state: State<AppState>,
     loadout_id: i64,
-) -> Result<PluginsViewDto, String> {
+) -> Result<plugins::PluginsView, String> {
     let core = state.core.lock().map_err(|e| e.to_string())?;
-    let rows = loadout::entries(&core, loadout_id).map_err(|e| e.to_string())?;
-    let order =
-        plugins::compute_load_order(&virtually_deployed_rows(&rows), &skyrim_game_context(&core));
-    Ok(plugins_view_dto(&order))
+    if !has_page(&core, loadout_id, GameSection::Plugins)? {
+        return Ok(plugins::view_of(&plugins::LoadOrder::default()));
+    }
+    let rows = registry()
+        .virtual_entries(&core, loadout_id)
+        .map_err(|e| e.to_string())?;
+    Ok(plugins::loadout_view(&core, &rows))
 }
 
-/// The Archives tab: the same merged view, filtered to `.bsa`/`.ba2`. Which
-/// files exist and which mod provides each — not an inventory of what's
-/// packed inside them, and not an integrity check (BSA/BA2 parsing doesn't
-/// exist here yet, see `StubTab`'s former copy for this tab).
+/// The Archives tab: the merged view filtered to the game's archive files.
+/// Which files exist and which mod provides each, not an inventory of what
+/// is packed inside them.
 #[tauri::command]
 pub(crate) fn loadout_archives(
     state: State<AppState>,
     loadout_id: i64,
-) -> Result<Vec<DirectoryEntryDto>, String> {
+) -> Result<Vec<conflicts::DirectoryEntry>, String> {
     let core = state.core.lock().map_err(|e| e.to_string())?;
-    Ok(merged_view_dto(&core, loadout_id)?
-        .into_iter()
-        .filter(|e| has_extension(&e.relative_path, &["bsa", "ba2"]))
-        .collect())
-}
-
-/// One save file, as found on disk — the Sauvegardes tab. `revision` is
-/// always `None` today: the Core has no way yet to know which loadout
-/// revision was active when a given save was written (see `StubTab`'s
-/// former copy for this tab) — this only ever lists what's on disk.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveFileDto {
-    pub file_name: String,
-    pub size_bytes: u64,
-    /// Unix seconds — no `chrono` dependency just for this, the client
-    /// formats it for display.
-    pub modified_at: Option<i64>,
+    if !has_page(&core, loadout_id, GameSection::Archives)? {
+        return Ok(Vec::new());
+    }
+    let rows = registry()
+        .virtual_entries(&core, loadout_id)
+        .map_err(|e| e.to_string())?;
+    Ok(modlab_game_skyrim::bsa::list_archives(&rows))
 }
 
 /// Read-only (Lecture tier, §7.2). An empty list — missing saves folder or
 /// none written yet — is not an error, same rule `minecraft_content` follows.
 #[tauri::command]
-pub(crate) fn skyrim_saves(state: State<AppState>) -> Result<Vec<SaveFileDto>, String> {
+pub(crate) fn skyrim_saves(
+    state: State<AppState>,
+) -> Result<Vec<modlab_game_skyrim::saves::SaveFile>, String> {
     let core = state.core.lock().map_err(|e| e.to_string())?;
-    let Some(dir) = resolve_slot(&core, &SkyrimAdapter, "saves_dir") else {
-        return Ok(Vec::new());
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Ok(Vec::new());
-    };
-    let mut saves: Vec<SaveFileDto> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.path()
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| x.eq_ignore_ascii_case("ess"))
-        })
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            let modified_at = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-            Some(SaveFileDto {
-                file_name: e.file_name().to_string_lossy().into_owned(),
-                size_bytes: meta.len(),
-                modified_at,
-            })
-        })
-        .collect();
-    saves.sort_by(|a, b| b.file_name.cmp(&a.file_name));
-    Ok(saves)
+    Ok(resolve_slot(&core, &SkyrimAdapter, "saves_dir")
+        .map(|dir| modlab_game_skyrim::saves::list_saves(&dir))
+        .unwrap_or_default())
 }
 
 #[tauri::command]
@@ -600,9 +279,7 @@ pub(crate) fn set_mod_category(
 pub(crate) fn game_categories(
     game_id: String,
 ) -> Result<Vec<modlab_core::game_adapter::GameCategory>, String> {
-    Ok(crate::adapters()
-        .into_iter()
-        .find(|adapter| adapter.id() == game_id)
+    Ok(crate::adapter_by_id(&game_id)
         .map(|adapter| adapter.categories().to_vec())
         .unwrap_or_default())
 }
@@ -1331,31 +1008,6 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn resolve_mod_tree_uses_the_installed_folder_then_the_extracted_tree() {
-        let root = scratch("mod-tree");
-        let installed = root.join("installed");
-        let extracted = root.join("mods").join("4");
-        fs::create_dir_all(&installed).unwrap();
-        fs::create_dir_all(&extracted).unwrap();
-        assert_eq!(
-            resolve_mod_tree(&installed, &extracted).as_deref(),
-            Some(installed.as_path())
-        );
-
-        let archive = root.join("SkyUI.7z");
-        fs::write(&archive, b"7z").unwrap();
-        assert_eq!(
-            resolve_mod_tree(&archive, &extracted).as_deref(),
-            Some(extracted.as_path())
-        );
-
-        let missing = root.join("nope");
-        let also_missing = root.join("mods").join("9");
-        assert!(resolve_mod_tree(&missing, &also_missing).is_none());
-        let _ = fs::remove_dir_all(&root);
-    }
-
     /// A fake SKSE mod folder (loader beside `Data/`) and a fake "Address
     /// Library for SKSE Plugins" (plain Data mod), both imported enabled.
     fn skse_loadout(core: &Core, tag: &str) -> (i64, PathBuf, PathBuf) {
@@ -1429,6 +1081,17 @@ mod tests {
     /// Two mods sharing `interface/config.txt`, plus a third that is disabled
     /// and also provides it. The scan must badge the enabled pair and never
     /// look at the disabled one.
+    /// The conflict scan as the command runs it: the rows the game sees.
+    fn loadout_conflicts(
+        core: &Core,
+        loadout_id: i64,
+    ) -> Result<conflicts::ConflictSummary, String> {
+        let rows = registry()
+            .virtual_entries(core, loadout_id)
+            .map_err(|e| e.to_string())?;
+        Ok(conflicts::summary_for_entries(&rows))
+    }
+
     #[test]
     fn conflicts_dto_tallies_enabled_mods_and_leaves_out_disabled_ones() {
         let core = Core::open_in_memory().unwrap();
@@ -1903,5 +1566,327 @@ mod tests {
         for dir in [skyui, kept, cleared, vague, textures, patch, mine_dir] {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+    // ---- Lot A characterization tests (T1-T13): they freeze what the read
+    // ---- paths do today, before the logic moves out of this crate.
+
+    fn entry(name: &str, dir: &Path, enabled: bool) -> ImportEntry {
+        ImportEntry {
+            name: name.into(),
+            source_path: dir.to_path_buf(),
+            enabled,
+            version: None,
+        }
+    }
+
+    fn rows_of(core: &Core, loadout_id: i64) -> Vec<loadout::LoadoutEntryRow> {
+        loadout::entries(core, loadout_id).unwrap()
+    }
+
+    #[test]
+    fn t1_unreadable_message_starts_with_the_mod_id_then_the_folder() {
+        let core = Core::open_in_memory().unwrap();
+        let loadout = loadout::create(&core, "skyrimse", "Test").unwrap();
+        let gone = scratch("t1").join("renamed-away");
+        loadout::import_mods(&core, loadout.id, &[entry("Gone", &gone, true)]).unwrap();
+        let rows = rows_of(&core, loadout.id);
+
+        let dto = conflicts::summary_for_entries(&rows);
+
+        assert!(dto.mods.is_empty());
+        assert_eq!(
+            dto.unreadable.len(),
+            1,
+            "an unreadable mod is reported, never silently dropped"
+        );
+        let prefix = format!("{}: ", rows[0].mod_id);
+        assert!(
+            dto.unreadable[0].starts_with(&prefix),
+            "{}",
+            dto.unreadable[0]
+        );
+        assert!(dto.unreadable[0].contains("renamed-away"));
+    }
+
+    #[test]
+    fn t2_the_engine_mod_counts_through_its_data_folder_and_other_games_are_untouched() {
+        let core = Core::open_in_memory().unwrap();
+        let skyrim = loadout::create(&core, "skyrimse", "Skyrim").unwrap();
+        let skse = scratch("t2-skse");
+        fs::write(skse.join("skse64_loader.exe"), b"loader").unwrap();
+        fs::create_dir_all(skse.join("Data/Scripts")).unwrap();
+        fs::write(skse.join("Data/Scripts/Actor.pex"), b"engine").unwrap();
+        let other = scratch("t2-other");
+        fs::create_dir_all(other.join("Scripts")).unwrap();
+        fs::write(other.join("Scripts/Actor.pex"), b"other").unwrap();
+        loadout::import_mods(
+            &core,
+            skyrim.id,
+            &[
+                entry("SKSE64", &skse, true),
+                entry("Scripts Mod", &other, true),
+            ],
+        )
+        .unwrap();
+
+        let dto = loadout_conflicts(&core, skyrim.id).unwrap();
+
+        let engine = dto.mods.iter().find(|m| m.name == "SKSE64").unwrap();
+        let scripts = dto.mods.iter().find(|m| m.name == "Scripts Mod").unwrap();
+        assert_eq!((engine.wins, engine.loses), (0, 1));
+        assert_eq!((scripts.wins, scripts.loses), (1, 0));
+
+        let minecraft = loadout::create(&core, "minecraft", "Minecraft").unwrap();
+        let a = scratch("t2-mc-a");
+        let b = scratch("t2-mc-b");
+        fs::write(a.join("shared.jar"), b"a").unwrap();
+        fs::write(b.join("shared.jar"), b"b").unwrap();
+        loadout::import_mods(
+            &core,
+            minecraft.id,
+            &[entry("Mod A", &a, true), entry("Mod B", &b, true)],
+        )
+        .unwrap();
+        let dto = loadout_conflicts(&core, minecraft.id).unwrap();
+        let a_row = dto.mods.iter().find(|m| m.name == "Mod A").unwrap();
+        let b_row = dto.mods.iter().find(|m| m.name == "Mod B").unwrap();
+        assert_eq!((a_row.wins, a_row.loses), (0, 1));
+        assert_eq!((b_row.wins, b_row.loses), (1, 0));
+        for dir in [skse, other, a, b] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Enabled `A` (loses) and `B` (wins) share `textures/x.dds`; `Off` is
+    /// disabled and `Gone` points at a missing folder. `A` also holds archives.
+    fn directory_fixture(core: &Core, tag: &str) -> (i64, Vec<PathBuf>) {
+        let loadout = loadout::create(core, "skyrimse", "Test").unwrap();
+        let a = scratch(&format!("{tag}-a"));
+        let b = scratch(&format!("{tag}-b"));
+        let off = scratch(&format!("{tag}-off"));
+        fs::create_dir_all(a.join("textures")).unwrap();
+        fs::create_dir_all(b.join("textures")).unwrap();
+        fs::write(a.join("textures/x.dds"), b"a").unwrap();
+        fs::write(b.join("textures/x.dds"), b"b").unwrap();
+        fs::write(a.join("Mine.bsa"), b"a").unwrap();
+        fs::write(a.join("Other.BA2"), b"a").unwrap();
+        fs::write(a.join("Backup.bsa.bak"), b"a").unwrap();
+        fs::write(a.join("Plugin.esp"), b"a").unwrap();
+        fs::write(off.join("Hidden.bsa"), b"a").unwrap();
+        let gone = a.join("not-here");
+        loadout::import_mods(
+            core,
+            loadout.id,
+            &[
+                entry("A", &a, true),
+                entry("Off", &off, false),
+                entry("Gone", &gone, true),
+                entry("B", &b, true),
+            ],
+        )
+        .unwrap();
+        (loadout.id, vec![a, b, off])
+    }
+
+    #[test]
+    fn t3_directory_view_keeps_enabled_mods_and_skips_unreadable_ones_silently() {
+        let core = Core::open_in_memory().unwrap();
+        let (id, dirs) = directory_fixture(&core, "t3");
+
+        let rows = registry().virtual_entries(&core, id).unwrap();
+        let view = conflicts::merged_view_for_entries(&rows);
+
+        let dds = view
+            .iter()
+            .find(|e| e.relative_path.replace('\\', "/") == "textures/x.dds")
+            .unwrap();
+        assert_eq!(dds.mod_name, "B", "the last enabled mod wins");
+        assert_eq!(dds.contributor_count, 2);
+        assert!(
+            view.iter()
+                .all(|e| e.mod_name != "Off" && e.mod_name != "Gone"),
+            "a disabled or unreadable mod contributes nothing, and nothing is reported"
+        );
+        assert!(view.iter().all(|e| e.relative_path != "Hidden.bsa"));
+        for dir in dirs {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn t4_archives_tab_keeps_bsa_and_ba2_case_insensitively_only() {
+        let core = Core::open_in_memory().unwrap();
+        let (id, dirs) = directory_fixture(&core, "t4");
+
+        let rows = registry().virtual_entries(&core, id).unwrap();
+        let mut names: Vec<String> = modlab_game_skyrim::bsa::list_archives(&rows)
+            .into_iter()
+            .map(|e| e.relative_path)
+            .collect();
+        names.sort();
+
+        assert_eq!(names, vec!["Mine.bsa", "Other.BA2"]);
+        for dir in dirs {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn t5_dependency_reports_name_a_missing_engine_and_keep_disabled_mods() {
+        let core = Core::open_in_memory().unwrap();
+        let loadout = loadout::create(&core, "skyrimse", "Test").unwrap();
+        let needs = scratch("t5-needs");
+        fs::create_dir_all(needs.join("SKSE/Plugins")).unwrap();
+        fs::write(needs.join("SKSE/Plugins/x.dll"), b"dll").unwrap();
+        let plain = scratch("t5-plain");
+        fs::write(plain.join("readme.txt"), b"x").unwrap();
+        loadout::import_mods(
+            &core,
+            loadout.id,
+            &[
+                entry("Needs SKSE", &needs, false),
+                entry("Plain", &plain, true),
+            ],
+        )
+        .unwrap();
+        let rows = rows_of(&core, loadout.id);
+        let needs_id = rows.iter().find(|r| r.name == "Needs SKSE").unwrap().mod_id;
+        let plain_id = rows.iter().find(|r| r.name == "Plain").unwrap().mod_id;
+
+        let scan = DependencyScan::gather(&core, loadout.id).unwrap();
+        assert_eq!(scan.game_id(), Some("skyrimse"));
+        let reports = scan.resolve(registry());
+
+        let report = reports
+            .iter()
+            .find(|r| r.mod_id == needs_id)
+            .expect("a disabled mod is still reported");
+        assert_eq!(report.dependencies.len(), 1);
+        assert_eq!(report.dependencies[0].name, "SKSE");
+        assert_eq!(
+            report.dependencies[0].state,
+            modlab_core::game_adapter::DependencyState::Missing
+        );
+        // T6: a mod with nothing to report is left out of the list.
+        assert!(reports.iter().all(|r| r.mod_id != plain_id));
+        for dir in [needs, plain] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn t5_an_unknown_game_or_a_missing_branch_reports_nothing() {
+        let core = Core::open_in_memory().unwrap();
+        let loadout = loadout::create(&core, "no-such-game", "Test").unwrap();
+        assert!(DependencyScan::gather(&core, loadout.id)
+            .unwrap()
+            .resolve(registry())
+            .is_empty());
+        let no_branch = DependencyScan::gather(&core, 9999).unwrap();
+        assert!(no_branch.game_id().is_none());
+        assert!(no_branch.resolve(registry()).is_empty());
+    }
+
+    #[test]
+    fn t9_pages_of_one_game_are_empty_for_a_branch_of_another_game() {
+        // Replaces the old behaviour (a Skyrim order computed for any branch):
+        // the adapter's declared sections decide which pages exist.
+        let core = Core::open_in_memory().unwrap();
+        let minecraft = loadout::create(&core, "minecraft", "Minecraft").unwrap();
+        let skyrim = loadout::create(&core, "skyrimse", "Skyrim").unwrap();
+        let unknown = loadout::create(&core, "no-such-game", "Other").unwrap();
+
+        assert!(!has_page(&core, minecraft.id, GameSection::Plugins).unwrap());
+        assert!(!has_page(&core, minecraft.id, GameSection::Archives).unwrap());
+        assert!(has_page(&core, skyrim.id, GameSection::Plugins).unwrap());
+        assert!(has_page(&core, skyrim.id, GameSection::Archives).unwrap());
+        assert!(!has_page(&core, unknown.id, GameSection::Plugins).unwrap());
+        assert!(!has_page(&core, 9999, GameSection::Plugins).unwrap());
+    }
+
+    #[test]
+    fn t11_game_categories_follow_the_adapter_and_unknown_games_are_empty() {
+        assert!(game_categories("no-such-game".into()).unwrap().is_empty());
+        for game in ["skyrimse", "minecraft"] {
+            let list = game_categories(game.into()).unwrap();
+            assert!(list.iter().any(|c| c.id == "other"), "{game} lacks `other`");
+        }
+    }
+
+    #[test]
+    fn t13_ipc_shapes_stay_camel_case() {
+        use serde_json::json;
+        let summary = conflicts::ConflictSummary {
+            mods: vec![conflicts::ModConflictSummary {
+                mod_id: 1,
+                name: "A".into(),
+                wins: 2,
+                loses: 3,
+            }],
+            unreadable: vec!["4: boom".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap(),
+            json!({"mods": [{"modId": 1, "name": "A", "wins": 2, "loses": 3}], "unreadable": ["4: boom"]})
+        );
+        let entry = conflicts::DirectoryEntry {
+            relative_path: "a/b.dds".into(),
+            mod_id: 1,
+            mod_name: "A".into(),
+            contributor_count: 2,
+        };
+        assert_eq!(
+            serde_json::to_value(&entry).unwrap(),
+            json!({"relativePath": "a/b.dds", "modId": 1, "modName": "A", "contributorCount": 2})
+        );
+        let save = modlab_game_skyrim::saves::SaveFile {
+            file_name: "s.ess".into(),
+            size_bytes: 5,
+            modified_at: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&save).unwrap(),
+            json!({"fileName": "s.ess", "sizeBytes": 5, "modifiedAt": null})
+        );
+        let config = modlab_core::mod_config::ModConfigFile {
+            name: "a.ini".into(),
+            relative_path: "MCM/a.ini".into(),
+            text: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&config).unwrap(),
+            json!({"name": "a.ini", "relativePath": "MCM/a.ini", "text": null})
+        );
+        let view = plugins::view_of(&plugins::LoadOrder {
+            entries: vec![plugins::LoadOrderEntry {
+                file_name: "A.esp".into(),
+                official: false,
+                source: plugins::PluginSource::GameData,
+                contributors: 1,
+                master: false,
+                light: false,
+                active: true,
+                missing_masters: vec![],
+                readable: true,
+            }],
+            issues: vec![plugins::LoadOrderIssue {
+                kind: plugins::IssueKind::Unreadable,
+                plugin: "A.esp".into(),
+                detail: None,
+            }],
+        });
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            json!({
+                "plugins": [{
+                    "fileName": "A.esp", "official": false, "modId": null, "modName": null,
+                    "contributorCount": 1, "master": false, "light": false, "active": true,
+                    "missingMasters": [], "readable": true
+                }],
+                "issues": [{"kind": "unreadable", "plugin": "A.esp", "detail": null}],
+                "activeFull": 1, "activeLight": 0,
+                "fullLimit": plugins::MAX_FULL_PLUGINS, "lightLimit": plugins::MAX_LIGHT_PLUGINS
+            })
+        );
     }
 }

@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
+
 /// One mod's contribution to a conflict check: an id, a name (for
 /// readable output), and the relative file paths it provides.
 pub struct ModFiles {
@@ -254,6 +256,95 @@ pub fn report_for_entries(entries: &[LoadoutEntryRow]) -> ConflictReport {
         mods,
         unreadable,
     }
+}
+
+/// One mod's share of a loadout's conflicts, as a client shows it. Counts
+/// are `i64` because that is what crosses IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModConflictSummary {
+    pub mod_id: i64,
+    pub name: String,
+    pub wins: i64,
+    pub loses: i64,
+}
+
+/// The conflict scan of a loadout, reshaped for a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictSummary {
+    pub mods: Vec<ModConflictSummary>,
+    /// Enabled mods whose folder could not be read, as `id: reason`.
+    ///
+    /// An empty `mods` list plus a non-empty `unreadable` list means "not
+    /// scanned", never "no conflict": a client must not conflate the two.
+    pub unreadable: Vec<String>,
+}
+
+/// [`report_for_entries`] reduced to what a client needs: per-mod counts and
+/// the unreadable folders, without every conflicting path. The caller passes
+/// the rows the game will see (`GameAdapter::virtual_rows`).
+#[must_use]
+pub fn summary_for_entries(entries: &[LoadoutEntryRow]) -> ConflictSummary {
+    let report = report_for_entries(entries);
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    ConflictSummary {
+        mods: report
+            .mods
+            .into_iter()
+            .map(|m| ModConflictSummary {
+                mod_id: m.mod_id,
+                name: m.name,
+                wins: count(m.wins),
+                loses: count(m.loses),
+            })
+            .collect(),
+        unreadable: report
+            .unreadable
+            .into_iter()
+            .map(|(mod_id, why)| format!("{mod_id}: {why}"))
+            .collect(),
+    }
+}
+
+/// One path of the merged view, as a client shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryEntry {
+    pub relative_path: String,
+    pub mod_id: i64,
+    pub mod_name: String,
+    pub contributor_count: i64,
+}
+
+/// [`merged_view`] over a loadout's rows: enabled mods only, in the order
+/// given. Unlike [`report_for_entries`], a folder that cannot be read is
+/// skipped without being reported. The caller passes the rows the game will
+/// see (`GameAdapter::virtual_rows`).
+#[must_use]
+pub fn merged_view_for_entries(entries: &[LoadoutEntryRow]) -> Vec<DirectoryEntry> {
+    let mods: Vec<ModFiles> = entries
+        .iter()
+        .filter(|r| r.enabled)
+        .filter_map(|r| {
+            list_files_relative(&r.source_path)
+                .ok()
+                .map(|files| ModFiles {
+                    mod_id: r.mod_id,
+                    name: r.name.clone(),
+                    files,
+                })
+        })
+        .collect();
+    merged_view(&mods)
+        .into_iter()
+        .map(|f| DirectoryEntry {
+            relative_path: f.relative_path.display().to_string(),
+            mod_id: f.winner_mod_id,
+            mod_name: f.winner_mod_name,
+            contributor_count: i64::try_from(f.contributor_count).unwrap_or(i64::MAX),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -630,5 +721,88 @@ mod tests {
             "the readable mod is still scanned and badgeable"
         );
         assert_eq!(report.mods[0].mod_id, 1);
+    }
+
+    #[test]
+    fn summary_counts_per_mod_and_names_the_unreadable_folder_after_its_id() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        for dir in [&dir_a, &dir_b] {
+            fs::create_dir_all(dir.path().join("interface")).unwrap();
+            fs::write(dir.path().join("interface/config.txt"), b"x").unwrap();
+        }
+        let gone = dir_a.path().join("renamed-away");
+
+        let summary = summary_for_entries(&[
+            row(1, "Lux", dir_a.path().to_path_buf(), true, 0),
+            row(2, "SkyUI", dir_b.path().to_path_buf(), true, 1),
+            row(3, "Gone", gone, true, 2),
+            row(4, "Off", dir_b.path().to_path_buf(), false, 3),
+        ]);
+
+        assert_eq!(summary.mods.len(), 2, "disabled and unreadable are out");
+        assert_eq!((summary.mods[0].wins, summary.mods[0].loses), (0, 1));
+        assert_eq!((summary.mods[1].wins, summary.mods[1].loses), (1, 0));
+        assert_eq!(summary.unreadable.len(), 1);
+        assert!(summary.unreadable[0].starts_with("3: "));
+        assert!(summary.unreadable[0].contains("renamed-away"));
+    }
+
+    #[test]
+    fn summary_serializes_in_camel_case() {
+        let summary = ConflictSummary {
+            mods: vec![ModConflictSummary {
+                mod_id: 1,
+                name: "A".into(),
+                wins: 2,
+                loses: 3,
+            }],
+            unreadable: vec!["4: boom".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap(),
+            serde_json::json!({
+                "mods": [{"modId": 1, "name": "A", "wins": 2, "loses": 3}],
+                "unreadable": ["4: boom"]
+            })
+        );
+    }
+
+    #[test]
+    fn merged_view_for_entries_skips_disabled_and_unreadable_mods_silently() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        for dir in [&dir_a, &dir_b] {
+            fs::create_dir_all(dir.path().join("textures")).unwrap();
+            fs::write(dir.path().join("textures/x.dds"), b"x").unwrap();
+        }
+        fs::write(dir_a.path().join("only-a.txt"), b"x").unwrap();
+        let gone = dir_a.path().join("not-here");
+
+        let view = merged_view_for_entries(&[
+            row(1, "A", dir_a.path().to_path_buf(), true, 0),
+            row(2, "Off", dir_b.path().to_path_buf(), false, 1),
+            row(3, "Gone", gone, true, 2),
+            row(4, "B", dir_b.path().to_path_buf(), true, 3),
+        ]);
+
+        let dds = view
+            .iter()
+            .find(|e| e.relative_path.replace('\\', "/") == "textures/x.dds")
+            .unwrap();
+        assert_eq!((dds.mod_name.as_str(), dds.contributor_count), ("B", 2));
+        assert!(view.iter().any(|e| e.relative_path == "only-a.txt"));
+        assert!(view
+            .iter()
+            .all(|e| e.mod_name != "Off" && e.mod_name != "Gone"));
+        assert_eq!(
+            serde_json::to_value(&view[0])
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["contributorCount", "modId", "modName", "relativePath"]
+        );
     }
 }

@@ -113,7 +113,7 @@ flowchart LR
     DL --> LIB
 ```
 
-Le module `store` n'est appelé que par la CLI (écart E9). Flèches : dépendances principales.
+Le module `store` n'est appelé que par la CLI (écart E9). Flèches : dépendances principales. Ajoutés le 28 nov. (lot A, logique sortie de l'hôte) : `adapter_registry` (registre des jeux), `game_paths` (chemins effectifs), `dependencies` (analyse des dépendances) ; `conflicts` et `mod_config` portent aussi les vues lues par l'interface. Point d'extension `GameAdapter::virtual_rows` (lignes virtuelles d'un moteur ou loader ; Skyrim l'utilise pour SKSE).
 
 ### 3.2 Adaptateurs de jeu
 
@@ -197,7 +197,7 @@ Le réel et la cible ne coïncident pas sur les points suivants. Aucune solution
 | E2 | Le vocabulaire de sections de jeu (`Packs`, `Worlds`, `Servers`) est dans l'enum du Core | `crates/modlab-core/src/game_adapter.rs:33-35` |
 | E3 | L'hôte Tauri est un second moteur : lancement, déploiement USVFS, `plugins.txt`, FOMOD, synchro du loader Minecraft y vivent | `crates/modlab-ui/src/commands/launch.rs:809,884,918` ; `crates/modlab-ui/src/commands/mods.rs:436,912,1084` ; `crates/modlab-ui/src/lib.rs:362,392` |
 | E4 | Le contrat `GameAdapter` ne couvre pas le lancement, le déploiement ni le diagnostic | `crates/modlab-core/src/game_adapter.rs:821-824` |
-| E5 | La liste des adaptateurs est figée à deux, dans l'hôte | `crates/modlab-ui/src/lib.rs:281` |
+| E5 | ~~La liste des adaptateurs est figée à deux, dans l'hôte~~ Réglé le 28 nov. (lot A) : registre `AdapterRegistry` dans le Core, rempli par l'hôte au démarrage ; la liste des jeux branchés reste écrite dans l'hôte (c'est son rôle d'assembler) | `crates/modlab-core/src/adapter_registry.rs` |
 | E6 | Pas de Provider : le Core ne connaît aucune plateforme de mods, `source_host` est une chaîne | `crates/modlab-core/src/lib.rs:5-7` ; `crates/README.md`, section `modlab-game-minecraft` (« Pas encore ») |
 | E7 | Pas de MCP : aucun crate, aucune dépendance. L'interface affiche deux lignes « Phase 3 » | `Cargo.toml:2-9` ; `ui/src/components/Features/Settings/SettingsPane.tsx:814-826` |
 | E8 | SQLite sans WAL ni `busy_timeout`. L'écrivain unique repose sur un `Mutex` dans le seul process Tauri ; la CLI ouvre le même fichier | `crates/modlab-core/src/lib.rs:259-264` ; `crates/modlab-ui/src/lib.rs:25` ; `crates/modlab-cli/src/main.rs:12-19` |

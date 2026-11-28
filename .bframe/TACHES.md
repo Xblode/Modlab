@@ -10,6 +10,16 @@ Une case par tâche, avec son sujet entre parenthèses.
 
 ## Maintenant
 
+Logique éparpillée — sortir la logique de la couche Tauri (plan validé le 2026-11-28). Chaque lot : analyse ciblée → validation de Benjamin → tests de caractérisation → déplacement → vérifications (fmt, clippy, check, test, build) (Revue d'architecture) :
+- [x] 2026-11-28 : A. Lecture → Core (registre des jeux, chemins, conflits, configs, dépendances) et adaptateur Skyrim (plugins, archives, sauvegardes) ; ≈ 385 lignes sorties de l'hôte, 28 tests ajoutés, CLI alignée sur l'interface. Essai manuel dans l'app à faire par Benjamin. Reste : fusion des 3 copies de `ToolClassifyQuery` (avec A2)
+- [ ] A2. Lectures restantes : contenu Minecraft, faits de l'assistant, liste des mods
+- [ ] B. Chemins : chemins des jeux, chemins forcés, scan vanilla → Core / adaptateurs
+- [ ] C. Installation : installer, désinstaller, supprimer un mod, FOMOD → Core / adaptateur Skyrim
+- [ ] D. Instances et imports : créer, supprimer, restaurer, imports MO2 et Minecraft, révisions → Core / adaptateurs
+- [ ] E. Lancement : lancer, suivre, arrêter, réglages graphiques → adaptateurs (nouvelle partie du contrat des jeux)
+- [ ] F. Téléchargements : nommage et rangement des fichiers → Core
+Restent dans Tauri : navigateur intégré, compte Microsoft, PowerShell, fenêtres et dossiers, vérification des chemins IPC, assistant IA (gelé).
+
 Refactor 2026-11-25 :
 - [x] 1. Ménage : UI (code mort, classes CSS mortes) et Rust (thiserror retiré de modlab-ui, serde_json en dev-dependency, [workspace.dependencies], en-tête core, .gitignore sans src-tauri, test archive perso retiré) (fait 2026-11-25)
 - [x] 2. Factorisation UI : Dialog commun, table canaux unique, ligne de chemin unique Réglages/Mon jeu, Button/états vides (fait 2026-11-25)
@@ -89,6 +99,7 @@ Défauts relevés par la contre-vérification, pour le lot 2 (Bilan de la Phase 
 
 ## Plus tard
 
+- [ ] Accélérer les dépendances d'un mod : aujourd'hui toute la branche est recalculée pour un seul mod (`mod_dependencies`) (Revue d'architecture)
 - [ ] `.claude/launch.json` garde une config « maquette » (python, port 5502) alors que la maquette n'existe plus ; `tauri-dev.log` traîne à la racine (ignoré par Git) (Rangement des docs)
 - [ ] Commentaires du code avec d'anciens numéros de section (« §5 », « §6 », « §7.2 » de l'ancienne architecture) : les aligner sur `ARCHITECTURE.md` (`ui/src/api.ts`, `modlab-ui/src/commands/*.rs`, `transaction.rs`, `loadout.rs`, `modlab-ai`, `minecraft/instance.rs:26`) (Revue d'architecture)
 - [ ] Rendre le script `tauri:dev` de `ui/package.json` portable : il contient des chemins `C:/Users/planc/...` en dur (Bilan de la Phase 2)

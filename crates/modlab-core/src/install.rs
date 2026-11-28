@@ -26,6 +26,12 @@ pub struct InstallAdjustments {
     pub version_if_empty: Option<String>,
 }
 
+/// Where a mod's managed copy lives: `<data root>/mods/<mod id>`.
+#[must_use]
+pub fn mod_dir(data_root: &Path, mod_id: i64) -> PathBuf {
+    data_root.join("mods").join(mod_id.to_string())
+}
+
 /// Extract/copy into a sibling directory, rename it onto `dest`, then mark
 /// the mod installed. A failure at any point restores `dest` and the row.
 pub fn commit_install(

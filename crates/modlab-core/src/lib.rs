@@ -13,13 +13,16 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 
+pub mod adapter_registry;
 pub mod archive;
 pub mod conflicts;
 pub mod data_root;
+pub mod dependencies;
 pub mod download;
 pub mod filename_meta;
 pub mod files;
 pub mod game_adapter;
+pub mod game_paths;
 pub mod install;
 pub mod instance_root;
 pub mod loadout;

@@ -73,7 +73,7 @@ pub(crate) fn known_roots(data_root: &Path, core: Option<&Core>) -> Vec<PathBuf>
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         push_existing_root(&mut roots, Path::new(&local));
     }
-    for adapter in adapters() {
+    for adapter in adapters().iter().copied() {
         if let Some(install) = adapter.detect() {
             push_existing_root(&mut roots, &install.root);
         }
@@ -141,7 +141,7 @@ fn refuses_system_dir(path: &Path) -> Result<(), String> {
 
 /// Effective install `root` for `game_id` (override wins, else detection).
 fn game_install_root(core: &Core, game_id: &str) -> Option<PathBuf> {
-    let adapter = adapters().into_iter().find(|a| a.id() == game_id)?;
+    let adapter = crate::adapter_by_id(game_id)?;
     resolve_slot(core, adapter, "root")
 }
 

@@ -75,10 +75,7 @@ pub(crate) fn create_loadout(
             msg
         }
     })?;
-    if let Some(adapter) = crate::adapters()
-        .into_iter()
-        .find(|adapter| adapter.id() == game_id)
-    {
+    if let Some(adapter) = crate::adapter_by_id(&game_id) {
         modlab_core::instance_root::ensure_instance_root(
             &core,
             &state.data_root,

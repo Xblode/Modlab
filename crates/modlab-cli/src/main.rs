@@ -10,6 +10,7 @@
 //! point at somewhere else.
 
 use clap::{Parser, Subcommand};
+use modlab_core::adapter_registry::AdapterRegistry;
 use modlab_core::game_adapter::GameAdapter;
 use modlab_core::{
     archive, conflicts, loadout, open_at, resolve_data_root, store::Store, transaction,
@@ -367,9 +368,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Session terminée, VFS déconnectée.");
         }
         Commands::LoadoutConflicts { loadout_id } => {
-            let rows = loadout::entries(&core, loadout_id)?;
-            // Same scan the UI badges its rows from — one implementation, two
-            // clients (see `conflicts::report_for_entries`).
+            // Same rows and same scan the UI badges its rows from: the rows
+            // the game will see (its adapter's `virtual_rows`), then one
+            // implementation for two clients (`conflicts::report_for_entries`).
+            let registry = AdapterRegistry::new(vec![&SkyrimAdapter, &MinecraftAdapter]);
+            let rows = registry.virtual_entries(&core, loadout_id)?;
             let report = conflicts::report_for_entries(&rows);
             for (mod_id, error) in &report.unreadable {
                 println!("  ! mod {mod_id} non analysé — {error}");

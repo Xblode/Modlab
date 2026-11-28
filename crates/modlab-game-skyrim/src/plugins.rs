@@ -43,7 +43,10 @@ use std::path::{Path, PathBuf};
 
 use encoding_rs::WINDOWS_1252;
 use esplugin::{GameId, ParseOptions, Plugin};
+use modlab_core::game_paths::resolve_slot;
 use modlab_core::loadout::LoadoutEntryRow;
+use modlab_core::Core;
+use serde::Serialize;
 
 /// Always loaded first, in this order, whatever `plugins.txt` says.
 pub const OFFICIAL_PLUGINS: [&str; 5] = [
@@ -625,6 +628,109 @@ pub(crate) fn official_plugin_names(install_root: Option<&Path>) -> Vec<String> 
     official_names(install_root)
 }
 
+/// One row of the Plugins tab: a plugin at its real place in the load order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRow {
+    pub file_name: String,
+    pub official: bool,
+    /// `None` for a plugin that comes from the game's own `Data/` folder.
+    pub mod_id: Option<i64>,
+    pub mod_name: Option<String>,
+    pub contributor_count: usize,
+    pub master: bool,
+    pub light: bool,
+    pub active: bool,
+    pub missing_masters: Vec<String>,
+    pub readable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginIssue {
+    /// Stable code (`IssueKind::code`); the UI words it in French.
+    pub kind: &'static str,
+    pub plugin: String,
+    pub detail: Option<String>,
+}
+
+/// The Plugins tab: a [`LoadOrder`] reshaped for a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginsView {
+    pub plugins: Vec<PluginRow>,
+    pub issues: Vec<PluginIssue>,
+    pub active_full: usize,
+    pub active_light: usize,
+    pub full_limit: usize,
+    pub light_limit: usize,
+}
+
+/// A computed load order, field for field, plus the engine's limits.
+#[must_use]
+pub fn view_of(order: &LoadOrder) -> PluginsView {
+    let (active_full, active_light) = order.active_counts();
+    PluginsView {
+        plugins: order
+            .entries
+            .iter()
+            .map(|e| {
+                let (mod_id, mod_name) = match &e.source {
+                    PluginSource::Mod { mod_id, mod_name } => {
+                        (Some(*mod_id), Some(mod_name.clone()))
+                    }
+                    PluginSource::GameData => (None, None),
+                };
+                PluginRow {
+                    file_name: e.file_name.clone(),
+                    official: e.official,
+                    mod_id,
+                    mod_name,
+                    contributor_count: e.contributors,
+                    master: e.master,
+                    light: e.light,
+                    active: e.active,
+                    missing_masters: e.missing_masters.clone(),
+                    readable: e.readable,
+                }
+            })
+            .collect(),
+        issues: order
+            .issues
+            .iter()
+            .map(|i| PluginIssue {
+                kind: i.kind.code(),
+                plugin: i.plugin.clone(),
+                detail: i.detail.clone(),
+            })
+            .collect(),
+        active_full,
+        active_light,
+        full_limit: MAX_FULL_PLUGINS,
+        light_limit: MAX_LIGHT_PLUGINS,
+    }
+}
+
+/// What the real game install contributes to the load order, honouring the
+/// Réglages → Jeux overrides like every other path lookup.
+#[must_use]
+pub fn game_context(core: &Core) -> GameContext {
+    GameContext {
+        install_root: resolve_slot(core, &crate::SkyrimAdapter, "root"),
+        data_dir: resolve_slot(core, &crate::SkyrimAdapter, "data_dir"),
+    }
+}
+
+/// The Plugins tab: the load order ModLab will hand the game at launch,
+/// computed from the enabled mods' plugins (winner of each conflict), with
+/// masters first and missing masters reported. Read-only: nothing is
+/// written here. `rows` are the rows the game will see
+/// (`GameAdapter::virtual_rows`).
+#[must_use]
+pub fn loadout_view(core: &Core, rows: &[LoadoutEntryRow]) -> PluginsView {
+    view_of(&compute_load_order(rows, &game_context(core)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,5 +1203,121 @@ mod tests {
         let p = game_plugins_txt_path(Path::new(r"C:\fake\Local"));
         assert!(p.starts_with(r"C:\fake\Local"));
         assert!(p.ends_with(Path::new("Skyrim Special Edition").join("Plugins.txt")));
+    }
+
+    #[test]
+    fn view_copies_the_load_order_field_for_field() {
+        let order = LoadOrder {
+            entries: vec![
+                LoadOrderEntry {
+                    file_name: "Skyrim.esm".into(),
+                    official: true,
+                    source: PluginSource::GameData,
+                    contributors: 1,
+                    master: true,
+                    light: false,
+                    active: true,
+                    missing_masters: vec![],
+                    readable: true,
+                },
+                LoadOrderEntry {
+                    file_name: "Alpha.esl".into(),
+                    official: false,
+                    source: PluginSource::Mod {
+                        mod_id: 7,
+                        mod_name: "Alpha".into(),
+                    },
+                    contributors: 2,
+                    master: true,
+                    light: true,
+                    active: false,
+                    missing_masters: vec!["Gone.esm".into()],
+                    readable: false,
+                },
+            ],
+            issues: vec![LoadOrderIssue {
+                kind: IssueKind::MissingMaster,
+                plugin: "Alpha.esl".into(),
+                detail: Some("Gone.esm".into()),
+            }],
+        };
+
+        let view = view_of(&order);
+
+        assert_eq!(view.plugins[0].mod_id, None);
+        assert_eq!(view.plugins[0].mod_name, None);
+        assert_eq!(view.plugins[1].mod_id, Some(7));
+        assert_eq!(view.plugins[1].mod_name.as_deref(), Some("Alpha"));
+        assert_eq!(view.plugins[1].contributor_count, 2);
+        assert_eq!(view.plugins[1].missing_masters, vec!["Gone.esm"]);
+        assert_eq!(view.issues[0].kind, "missing_master");
+        assert_eq!((view.active_full, view.active_light), (1, 0));
+        assert_eq!(
+            (view.full_limit, view.light_limit),
+            (MAX_FULL_PLUGINS, MAX_LIGHT_PLUGINS)
+        );
+    }
+
+    #[test]
+    fn game_context_honours_the_path_overrides() {
+        let core = Core::open_in_memory().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        core.set_game_path_override("skyrimse", "data_dir", &data.path().display().to_string())
+            .unwrap();
+
+        let context = game_context(&core);
+
+        assert_eq!(context.data_dir.as_deref(), Some(data.path()));
+    }
+
+    #[test]
+    fn loadout_view_lists_a_mod_plugin_with_its_provider() {
+        let core = Core::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "Alpha.esp", 0, &[]);
+        let view = loadout_view(&core, &[row("Alpha", dir.path(), 1, true)]);
+
+        let alpha = view
+            .plugins
+            .iter()
+            .find(|p| p.file_name == "Alpha.esp")
+            .unwrap();
+        assert_eq!(alpha.mod_name.as_deref(), Some("Alpha"));
+        assert!(alpha.active);
+    }
+
+    #[test]
+    fn a_plugins_view_serializes_in_camel_case() {
+        let view = view_of(&LoadOrder {
+            entries: vec![LoadOrderEntry {
+                file_name: "A.esp".into(),
+                official: false,
+                source: PluginSource::GameData,
+                contributors: 1,
+                master: false,
+                light: false,
+                active: true,
+                missing_masters: vec![],
+                readable: true,
+            }],
+            issues: vec![LoadOrderIssue {
+                kind: IssueKind::Unreadable,
+                plugin: "A.esp".into(),
+                detail: None,
+            }],
+        });
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            serde_json::json!({
+                "plugins": [{
+                    "fileName": "A.esp", "official": false, "modId": null, "modName": null,
+                    "contributorCount": 1, "master": false, "light": false, "active": true,
+                    "missingMasters": [], "readable": true
+                }],
+                "issues": [{"kind": "unreadable", "plugin": "A.esp", "detail": null}],
+                "activeFull": 1, "activeLight": 0,
+                "fullLimit": MAX_FULL_PLUGINS, "lightLimit": MAX_LIGHT_PLUGINS
+            })
+        );
     }
 }

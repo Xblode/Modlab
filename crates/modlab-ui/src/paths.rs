@@ -147,10 +147,8 @@ pub(crate) fn game_paths_for(
     game_id: &str,
     loadout_id: Option<i64>,
 ) -> Result<GamePathsDto, String> {
-    let adapter = super::adapters()
-        .into_iter()
-        .find(|adapter| adapter.id() == game_id)
-        .ok_or_else(|| format!("jeu inconnu : {game_id}"))?;
+    let adapter =
+        crate::adapter_by_id(game_id).ok_or_else(|| format!("jeu inconnu : {game_id}"))?;
     let overrides = core
         .game_path_overrides(adapter.id())
         .map_err(|e| e.to_string())?;
@@ -337,9 +335,7 @@ pub(crate) fn install_target_for_loadout(
         .into_iter()
         .find(|branch| branch.id == loadout_id)
         .ok_or_else(|| format!("branche {loadout_id} introuvable"))?;
-    let adapter = super::adapters()
-        .into_iter()
-        .find(|adapter| adapter.id() == branch.game_id)
+    let adapter = crate::adapter_by_id(&branch.game_id)
         .ok_or_else(|| format!("jeu inconnu : {}", branch.game_id))?;
     if matches!(
         adapter.instance_root_policy(),

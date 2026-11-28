@@ -57,10 +57,8 @@ pub(crate) fn game_path_slots(
     state: State<AppState>,
     game_id: String,
 ) -> Result<Vec<GamePathSlotDto>, String> {
-    let adapter = adapters()
-        .into_iter()
-        .find(|a| a.id() == game_id)
-        .ok_or_else(|| format!("jeu inconnu : {game_id}"))?;
+    let adapter =
+        crate::adapter_by_id(&game_id).ok_or_else(|| format!("jeu inconnu : {game_id}"))?;
     let overrides = {
         let core = state.core.lock().map_err(|e| e.to_string())?;
         core.game_path_overrides(&game_id)
@@ -143,10 +141,7 @@ pub(crate) fn set_instance_path_override(
     core.set_instance_path_override(instance_id, &slot_id, path)
         .map_err(|e| e.to_string())?;
     if slot_id == modlab_core::game_adapter::INSTANCE_ROOT_SLOT {
-        if let Some(adapter) = crate::adapters()
-            .into_iter()
-            .find(|adapter| adapter.id() == game_id)
-        {
+        if let Some(adapter) = crate::adapter_by_id(&game_id) {
             if let modlab_core::game_adapter::InstanceRootPolicy::PerInstanceRoot {
                 subdirs, ..
             } = adapter.instance_root_policy()
@@ -313,10 +308,8 @@ pub(crate) fn game_install_entries(
     game_id: String,
     relative_path: Option<String>,
 ) -> Result<Vec<GameInstallEntryDto>, String> {
-    let adapter = adapters()
-        .into_iter()
-        .find(|a| a.id() == game_id)
-        .ok_or_else(|| format!("jeu inconnu : {game_id}"))?;
+    let adapter =
+        crate::adapter_by_id(&game_id).ok_or_else(|| format!("jeu inconnu : {game_id}"))?;
     let core = state.core.lock().map_err(|e| e.to_string())?;
     let Some(root) = resolve_slot(&core, adapter, "root") else {
         return Ok(Vec::new());
@@ -445,10 +438,8 @@ struct VanillaPaths {
 }
 
 fn vanilla_paths(core: &Core, game_id: &str) -> Result<VanillaPaths, String> {
-    let adapter = adapters()
-        .into_iter()
-        .find(|adapter| adapter.id() == game_id)
-        .ok_or_else(|| format!("jeu inconnu : {game_id}"))?;
+    let adapter =
+        crate::adapter_by_id(game_id).ok_or_else(|| format!("jeu inconnu : {game_id}"))?;
     if adapter.id() != SkyrimAdapter.id() {
         return Err("Le contrôle vanilla n'est pas disponible pour ce jeu.".into());
     }
