@@ -6,6 +6,8 @@ mod commands;
 mod download_progress;
 pub mod downloads;
 mod ipc_paths;
+#[cfg(test)]
+mod mod_table_tests;
 mod msa_store;
 mod paths;
 mod source_page;
@@ -178,69 +180,7 @@ pub(crate) fn loadout_dto(
     })
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModRowDto {
-    pub mod_id: i64,
-    pub name: String,
-    pub source_path: String,
-    pub enabled: bool,
-    pub position: i64,
-    /// The version the mod's own source declared, when it declared one —
-    /// a Minecraft jar's manifest does, an MO2 import doesn't. `None`
-    /// renders as a dash; the table never invents one.
-    pub version: Option<String>,
-    /// `"downloading"` (the transfer has started, the file is not here yet),
-    /// `"archived"` (captured, nothing extracted yet — the table shows it
-    /// but it cannot be enabled) or `"installed"`.
-    pub status: String,
-    /// The human's own free tag, `None` until they type one.
-    pub category: Option<String>,
-    pub archive_path: Option<String>,
-    /// Free loader id from the loadout's game adapter (`"skse"`,
-    /// `"skse-vr"`, `"forge"`, `"fabric"`, `"neoforge"`, …), or absent.
-    /// `GameAdapter::classify_tool` decides — the shell does not branch on
-    /// the game and does not look at the file name itself. This flag is
-    /// not a metadata cell.
-    pub tool: Option<String>,
-    /// Version that goes with `tool`. Absent when the adapter has none.
-    /// The table's own `version` column is a separate fact.
-    pub tool_version: Option<String>,
-    /// Opaque host token stored on the mod (`nexus`, `curseforge`,
-    /// `modrinth`, `silverlock`, `other`, `unknown`). `None` on rows that
-    /// predate the column.
-    pub source_host: Option<String>,
-    /// Page to reopen in the embedded browser. Not the file URL.
-    pub page_url: Option<String>,
-    /// Game versions the file declared. Empty when it declared none.
-    /// A row still downloading has none yet.
-    pub game_versions: Vec<String>,
-    /// Loader ids (`fabric`, `forge`, `neoforge`, `quilt`). Empty when the
-    /// file did not say, and on a row that is still downloading.
-    pub loaders: Vec<String>,
-    /// Dependency names or ids the file declared.
-    pub dependencies: Vec<String>,
-    /// True when `field_sources.category` is `user`. An automatic fill
-    /// will not replace that choice.
-    pub category_user_set: bool,
-    /// Category text as the file wrote it, before the game list translates it.
-    pub category_raw: Option<String>,
-    /// Nexus category number when the file had one.
-    pub category_nexus_id: Option<String>,
-    pub nexus_mod_id: Option<String>,
-    pub author: Option<String>,
-    pub website: Option<String>,
-    /// Byte length of the mod file. `None` until it is known. Kept after
-    /// the file is removed.
-    pub size_bytes: Option<i64>,
-    /// When the mod became installed, ISO 8601 UTC. `None` before that,
-    /// and while the row is still a download or an archive.
-    pub installed_at: Option<String>,
-    /// When the mod was downloaded or otherwise obtained, ISO 8601 UTC.
-    /// Set as soon as a download starts. `None` when it could not be
-    /// recovered. Kept after the file is removed.
-    pub downloaded_at: Option<String>,
-}
+pub(crate) type ModRowDto = modlab_core::mod_table::ModTableRow;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -478,65 +418,7 @@ pub(crate) fn sync_mc_branch_loader(
 }
 
 pub(crate) fn entries_dto(core: &Core, loadout_id: i64) -> Result<Vec<ModRowDto>, String> {
-    let downloads = download::list(core).map_err(|e| e.to_string())?;
-    let rows = loadout::entries(core, loadout_id).map_err(|e| e.to_string())?;
-    let adapter = adapter_for_loadout(core, loadout_id)?;
-    let ids: Vec<i64> = rows.iter().map(|row| row.mod_id).collect();
-    let user_set = modlab_core::mod_meta::category_user_flags(core, &ids)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .collect::<std::collections::HashMap<_, _>>();
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            let installed = row.status == modlab_core::loadout::STATUS_INSTALLED;
-            let capture = downloads
-                .iter()
-                .find(|item| item.mod_id == Some(row.mod_id));
-            let mark = adapter.and_then(|adapter| {
-                adapter.classify_tool(&ToolClassifyQuery {
-                    name: &row.name,
-                    source_path: &row.source_path,
-                    archive_path: row.archive_path.as_deref(),
-                    stored_version: row.version.as_deref(),
-                    source_url: capture.map(|item| item.url.as_str()).unwrap_or(""),
-                    download_file_name: capture.map(|item| item.file_name.as_str()).unwrap_or(""),
-                })
-            });
-            let downloading = row.status == modlab_core::loadout::STATUS_DOWNLOADING;
-            ModRowDto {
-                mod_id: row.mod_id,
-                name: row.name,
-                source_path: row.source_path.display().to_string(),
-                enabled: row.enabled,
-                position: row.position,
-                version: row.version,
-                status: row.status,
-                category: row.category,
-                archive_path: row.archive_path.map(|path| path.display().to_string()),
-                tool: mark.as_ref().map(|found| found.tool.clone()),
-                tool_version: mark.and_then(|found| found.version),
-                source_host: row.source_host,
-                page_url: row.page_url,
-                game_versions: if downloading {
-                    Vec::new()
-                } else {
-                    row.game_versions
-                },
-                loaders: if downloading { Vec::new() } else { row.loaders },
-                dependencies: row.dependencies.into_iter().map(|dep| dep.id).collect(),
-                category_user_set: user_set.get(&row.mod_id).copied().unwrap_or(false),
-                category_raw: row.category_raw,
-                category_nexus_id: row.category_nexus_id,
-                nexus_mod_id: row.nexus_mod_id,
-                author: row.author,
-                website: row.website,
-                size_bytes: row.size_bytes,
-                installed_at: if installed { row.installed_at } else { None },
-                downloaded_at: row.downloaded_at,
-            }
-        })
-        .collect())
+    modlab_core::mod_table::mod_table(core, registry(), loadout_id).map_err(|e| e.to_string())
 }
 
 /// The loadout's own adapter, so a Minecraft row is not classified with
@@ -580,7 +462,8 @@ pub(crate) fn refresh_mod_metadata(
     }
     let downloads = download::list(core).map_err(|e| e.to_string())?;
     let mut file_names = Vec::new();
-    if let Some(captured) = downloads.iter().find(|item| item.mod_id == Some(mod_id)) {
+    let capture = download::capture_for_mod(&downloads, mod_id);
+    if let Some(captured) = capture {
         file_names.push(captured.file_name.clone());
     }
     if let Some(name) = row.archive_path.as_ref().and_then(|path| path.file_name()) {
@@ -633,20 +516,15 @@ pub(crate) fn refresh_mod_metadata(
 
     let filename_extra = adapter.and_then(|adapter| best_filename_extra(adapter, &file_names));
 
+    // Same query as the Mods table and the dependency scan, so the three
+    // agree on which rows are loaders.
     let keep_tool = adapter
         .and_then(|adapter| {
-            adapter.classify_tool(&ToolClassifyQuery {
-                name: &row.name,
-                source_path: &row.source_path,
-                archive_path: row.archive_path.as_deref(),
-                stored_version: row.version.as_deref(),
-                source_url: downloads
-                    .iter()
-                    .find(|item| item.mod_id == Some(mod_id))
-                    .map(|item| item.url.as_str())
-                    .unwrap_or(""),
-                download_file_name: file_names.first().map(String::as_str).unwrap_or(""),
-            })
+            adapter.classify_tool(&ToolClassifyQuery::for_row(
+                &row,
+                capture.map(|item| item.url.as_str()).unwrap_or(""),
+                capture.map(|item| item.file_name.as_str()).unwrap_or(""),
+            ))
         })
         .is_some();
 
@@ -974,18 +852,6 @@ pub(crate) fn sync_engine_mod_direct_install(
     tx.step(summary);
     tx.commit().map_err(|e| e.to_string())?;
     Ok(Some(guard))
-}
-
-/// What USVFS actually layers at launch: every mod, except that the engine mod
-/// (SKSE, recognised by its content) is reduced to its `Data\` part — its
-/// root files are copied for real (`engine::virtual_rows`). Mods merely named
-/// after SKSE stay in, so their plugins reach the Plugins tab and
-/// `plugins.txt`. Those two and the launch all use this set, so the tab shows
-/// exactly what the game gets.
-pub(crate) fn virtually_deployed_rows(
-    rows: &[loadout::LoadoutEntryRow],
-) -> Vec<loadout::LoadoutEntryRow> {
-    modlab_game_skyrim::engine::virtual_rows(rows)
 }
 
 /// Where an instance's own `plugins.txt` lives: the data root, keyed by

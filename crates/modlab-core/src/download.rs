@@ -237,6 +237,12 @@ pub fn list(core: &Core) -> Result<Vec<Download>> {
         .collect())
 }
 
+/// The capture that became `mod_id`, if the ledger has one.
+#[must_use]
+pub fn capture_for_mod(downloads: &[Download], mod_id: i64) -> Option<&Download> {
+    downloads.iter().find(|item| item.mod_id == Some(mod_id))
+}
+
 /// The url and file name of one capture — what a client needs to decide
 /// whether the archive is a known tool before filing it. The Core does not
 /// interpret either string.

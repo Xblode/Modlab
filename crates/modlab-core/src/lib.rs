@@ -29,6 +29,7 @@ pub mod loadout;
 pub mod mod_config;
 pub mod mod_measure;
 pub mod mod_meta;
+pub mod mod_table;
 pub mod store;
 pub mod transaction;
 

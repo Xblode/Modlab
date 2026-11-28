@@ -190,7 +190,7 @@ pub(crate) fn loadout_directory(
 
 /// Whether the branch's game declares this page. A page that belongs to
 /// one game answers with an empty list for a branch of another game.
-fn has_page(core: &Core, loadout_id: i64, section: GameSection) -> Result<bool, String> {
+pub(crate) fn has_page(core: &Core, loadout_id: i64, section: GameSection) -> Result<bool, String> {
     Ok(adapter_for_loadout(core, loadout_id)?
         .is_some_and(|adapter| adapter.capabilities().sections.contains(&section)))
 }
@@ -1198,9 +1198,8 @@ mod tests {
     fn skse_named_mods_go_through_usvfs_and_only_the_engine_is_cut_to_its_data() {
         let core = Core::open_in_memory().unwrap();
         let (loadout_id, skse, address_library) = skse_loadout(&core, "virtual");
-        let rows = loadout::entries(&core, loadout_id).unwrap();
 
-        let deployed = virtually_deployed_rows(&rows);
+        let deployed = registry().virtual_entries(&core, loadout_id).unwrap();
 
         let by_name = |n: &str| deployed.iter().find(|r| r.name == n).unwrap();
         assert_eq!(deployed.len(), 2);

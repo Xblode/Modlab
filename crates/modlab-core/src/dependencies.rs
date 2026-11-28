@@ -69,14 +69,11 @@ impl DependencyScan {
                     .captures
                     .iter()
                     .find(|(mod_id, _, _)| *mod_id == Some(row.mod_id));
-                let mark = adapter.classify_tool(&ToolClassifyQuery {
-                    name: &row.name,
-                    source_path: &row.source_path,
-                    archive_path: row.archive_path.as_deref(),
-                    stored_version: row.version.as_deref(),
-                    source_url: capture.map(|(_, url, _)| url.as_str()).unwrap_or(""),
-                    download_file_name: capture.map(|(_, _, name)| name.as_str()).unwrap_or(""),
-                });
+                let mark = adapter.classify_tool(&ToolClassifyQuery::for_row(
+                    row,
+                    capture.map(|(_, url, _)| url.as_str()).unwrap_or(""),
+                    capture.map(|(_, _, name)| name.as_str()).unwrap_or(""),
+                ));
                 DependencyMod {
                     mod_id: row.mod_id,
                     name: row.name.clone(),

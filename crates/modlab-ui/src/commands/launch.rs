@@ -813,7 +813,7 @@ fn start_game_session(state: &AppState, loadout_id: i64) -> Result<LaunchedSessi
     // A human override from Réglages → Jeux must win here — this is the
     // one place that actually launches the game, so it's the one place
     // an ignored override would be most visible (and most confusing).
-    let (install_root, game_exe, usvfs_dll, data_dir, rows, log_dir) = {
+    let (install_root, game_exe, usvfs_dll, data_dir, rows, vfs_rows, log_dir) = {
         let core = state.core.lock().map_err(|e| e.to_string())?;
         let (install_root, game_exe) = skyrim_install_paths(&core)
             .ok_or_else(|| "Skyrim SE introuvable sur cette machine".to_string())?;
@@ -825,11 +825,23 @@ fn start_game_session(state: &AppState, loadout_id: i64) -> Result<LaunchedSessi
         let data_dir = resolve_slot(&core, &SkyrimAdapter, "data_dir")
             .unwrap_or_else(|| install_root.join("Data"));
         let rows = loadout::entries(&core, loadout_id).map_err(|e| e.to_string())?;
+        // The engine mod contributes only its `Data\` part to the virtual layer.
+        let vfs_rows = registry()
+            .virtual_entries(&core, loadout_id)
+            .map_err(|e| e.to_string())?;
         // SKSE writes its journals next to SkyrimPrefs.ini (Documents).
         let log_dir = resolve_slot(&core, &SkyrimAdapter, "prefs_ini")
             .and_then(|p| p.parent().map(|d| d.join("SKSE")))
             .or_else(modlab_game_skyrim::skse::find_log_dir);
-        (install_root, game_exe, usvfs_dll, data_dir, rows, log_dir)
+        (
+            install_root,
+            game_exe,
+            usvfs_dll,
+            data_dir,
+            rows,
+            vfs_rows,
+            log_dir,
+        )
     };
 
     // SKSE's root files go for real into the game folder (safely: see
@@ -862,8 +874,6 @@ fn start_game_session(state: &AppState, loadout_id: i64) -> Result<LaunchedSessi
     }
     let loader = install_root.join(modlab_game_skyrim::engine::LOADER_FILE);
 
-    // The engine mod contributes only its `Data\` part to the virtual layer.
-    let vfs_rows = virtually_deployed_rows(&rows);
     let expected_plugins = modlab_game_skyrim::skse::expected_plugins(&vfs_rows);
 
     // Deterministic per-loadout name, not a shared literal: two loadouts

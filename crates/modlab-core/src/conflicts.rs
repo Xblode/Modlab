@@ -9,7 +9,9 @@
 //! MO2's `modlist.txt` direction is handled at import time, in
 //! `modlab_game_skyrim::mo2`.
 
-use crate::loadout::LoadoutEntryRow;
+use crate::adapter_registry::AdapterRegistry;
+use crate::loadout::{self, LoadoutEntryRow};
+use crate::{Core, Result};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -345,6 +347,68 @@ pub fn merged_view_for_entries(entries: &[LoadoutEntryRow]) -> Vec<DirectoryEntr
             contributor_count: i64::try_from(f.contributor_count).unwrap_or(i64::MAX),
         })
         .collect()
+}
+
+/// One mod of a loadout with its share of the conflict scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModScan {
+    pub name: String,
+    pub enabled: bool,
+    /// Distinct file paths this mod wins.
+    pub wins: usize,
+    /// Distinct file paths this mod loses to a later mod.
+    pub loses: usize,
+}
+
+/// A loadout read once for a client that wants facts, not rows: its game,
+/// its name, every stored mod with its conflict share, and the enabled mods
+/// whose folder could not be read (`id: reason`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadoutScan {
+    pub game_id: String,
+    pub loadout_name: String,
+    pub mods: Vec<ModScan>,
+    pub unreadable: Vec<String>,
+}
+
+/// Scan one loadout. The mod list is the stored rows; the conflicts are
+/// counted on the rows the game will see (`AdapterRegistry::virtual_entries`),
+/// so an engine mod is listed whole but counted on its virtual part. An
+/// unknown branch reads as `"?"` with no mods.
+pub fn scan_loadout(
+    core: &Core,
+    registry: &AdapterRegistry,
+    loadout_id: i64,
+) -> Result<LoadoutScan> {
+    let (game_id, loadout_name) = loadout::list(core)?
+        .into_iter()
+        .find(|branch| branch.id == loadout_id)
+        .map(|branch| (branch.game_id, branch.name))
+        .unwrap_or_else(|| ("?".to_string(), "?".to_string()));
+    let rows = loadout::entries(core, loadout_id)?;
+    let report = report_for_entries(&registry.virtual_entries(core, loadout_id)?);
+    let mods = rows
+        .iter()
+        .map(|row| {
+            let share = report.mods.iter().find(|m| m.mod_id == row.mod_id);
+            ModScan {
+                name: row.name.clone(),
+                enabled: row.enabled,
+                wins: share.map(|m| m.wins).unwrap_or(0),
+                loses: share.map(|m| m.loses).unwrap_or(0),
+            }
+        })
+        .collect();
+    Ok(LoadoutScan {
+        game_id,
+        loadout_name,
+        mods,
+        unreadable: report
+            .unreadable
+            .iter()
+            .map(|(id, why)| format!("{id}: {why}"))
+            .collect(),
+    })
 }
 
 #[cfg(test)]

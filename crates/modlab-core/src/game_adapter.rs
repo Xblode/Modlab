@@ -259,6 +259,27 @@ pub struct ToolClassifyQuery<'a> {
     pub download_file_name: &'a str,
 }
 
+impl<'a> ToolClassifyQuery<'a> {
+    /// The query for one loadout row. `source_url` and `download_file_name`
+    /// come from the row's capture, and are empty when it has none: the
+    /// adapter already sees the row's own name and paths.
+    #[must_use]
+    pub fn for_row(
+        row: &'a LoadoutEntryRow,
+        source_url: &'a str,
+        download_file_name: &'a str,
+    ) -> Self {
+        Self {
+            name: &row.name,
+            source_path: &row.source_path,
+            archive_path: row.archive_path.as_deref(),
+            stored_version: row.version.as_deref(),
+            source_url,
+            download_file_name,
+        }
+    }
+}
+
 /// A loader the adapter recognized on that row.
 ///
 /// `tool` is a free id (`"skse"`, `"skse-vr"`, `"forge"`, `"fabric"`,
@@ -1029,6 +1050,43 @@ mod tests {
         fn config_location(&self, _query: &LocationQuery<'_>) -> ConfigLocation {
             ConfigLocation::InInstall(None)
         }
+    }
+
+    #[test]
+    fn a_query_for_a_row_carries_its_own_fields_and_the_capture() {
+        let row = LoadoutEntryRow {
+            mod_id: 1,
+            name: "Name".into(),
+            source_path: PathBuf::from("C:/mods/name"),
+            enabled: true,
+            position: 0,
+            version: Some("1.0".into()),
+            status: "installed".into(),
+            category: None,
+            archive_path: Some(PathBuf::from("C:/dl/name.zip")),
+            source_host: None,
+            page_url: None,
+            game_versions: Vec::new(),
+            dependencies: Vec::new(),
+            loaders: Vec::new(),
+            category_raw: None,
+            category_nexus_id: None,
+            nexus_mod_id: None,
+            author: None,
+            website: None,
+            size_bytes: None,
+            installed_at: None,
+            downloaded_at: None,
+        };
+
+        let query = ToolClassifyQuery::for_row(&row, "https://x.invalid/a", "name.zip");
+
+        assert_eq!(query.name, "Name");
+        assert_eq!(query.source_path, Path::new("C:/mods/name"));
+        assert_eq!(query.archive_path, Some(Path::new("C:/dl/name.zip")));
+        assert_eq!(query.stored_version, Some("1.0"));
+        assert_eq!(query.source_url, "https://x.invalid/a");
+        assert_eq!(query.download_file_name, "name.zip");
     }
 
     #[test]

@@ -12,7 +12,7 @@ Une case par tâche, avec son sujet entre parenthèses.
 
 Logique éparpillée — sortir la logique de la couche Tauri (plan validé le 2026-11-28). Chaque lot : analyse ciblée → validation de Benjamin → tests de caractérisation → déplacement → vérifications (fmt, clippy, check, test, build) (Revue d'architecture) :
 - [x] 2026-11-28 : A. Lecture → Core (registre des jeux, chemins, conflits, configs, dépendances) et adaptateur Skyrim (plugins, archives, sauvegardes) ; ≈ 385 lignes sorties de l'hôte, 28 tests ajoutés, CLI alignée sur l'interface. Essai manuel dans l'app à faire par Benjamin. Reste : fusion des 3 copies de `ToolClassifyQuery` (avec A2)
-- [ ] A2. Lectures restantes : contenu Minecraft, faits de l'assistant, liste des mods
+- [x] 2026-11-28 : A2. Lectures restantes → Core (tableau Mods, faits de l'assistant, dossier réel d'une instance, une seule requête de classement) et adaptateur Minecraft (contenu) ; 18 tests ajoutés. Non commité : attend l'essai de Benjamin (dont un lancement Skyrim). Les 2 copies de racine d'instance de `paths.rs` restent pour le lot B
 - [ ] B. Chemins : chemins des jeux, chemins forcés, scan vanilla → Core / adaptateurs
 - [ ] C. Installation : installer, désinstaller, supprimer un mod, FOMOD → Core / adaptateur Skyrim
 - [ ] D. Instances et imports : créer, supprimer, restaurer, imports MO2 et Minecraft, révisions → Core / adaptateurs

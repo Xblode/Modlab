@@ -17,6 +17,7 @@
 pub mod archive_meta;
 pub mod branch_loader;
 pub mod categories;
+pub mod content;
 mod dependencies;
 pub mod filename;
 pub mod install;

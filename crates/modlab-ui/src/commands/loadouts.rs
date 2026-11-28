@@ -519,76 +519,39 @@ fn path_key(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-/// What a Minecraft instance holds besides its mods — what the Packs and
-/// Worlds views list. Plain directory listings, nothing parsed.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MinecraftContentDto {
-    pub resource_packs: Vec<String>,
-    pub shader_packs: Vec<String>,
-    pub worlds: Vec<String>,
-    /// Whether `servers.dat` exists. Its contents are **not** read: that
-    /// file is binary NBT, and ModLab has no NBT parser — the Servers view
-    /// says so out loud rather than showing an empty list that would read
-    /// as "you have no servers".
-    pub servers_dat_present: bool,
-}
-
 /// List an instance's resource packs, shader packs and worlds. Read-only
 /// (Lecture tier, §7.2). A missing folder is an empty list, not an error —
-/// a fresh instance simply has none yet.
+/// a fresh instance simply has none yet. A branch of a game without the
+/// Packs page gets the empty content.
 #[tauri::command]
-pub(crate) fn minecraft_content(state: State<AppState>) -> Result<MinecraftContentDto, String> {
-    let core = state.core.lock().map_err(|e| e.to_string())?;
+pub(crate) fn minecraft_content(
+    state: State<AppState>,
+) -> Result<modlab_game_minecraft::content::MinecraftContent, String> {
     let loadout_id = state
         .active_loadout
         .lock()
         .map_err(|e| e.to_string())?
         .unwrap_or(0);
-    let instance_id = loadout::list(&core)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|branch| branch.id == loadout_id)
-        .map(|branch| branch.instance_id);
-    let root = instance_id.and_then(|instance_id| {
-        let stored = modlab_core::instance_root::stored_instance_root(&core, instance_id).ok()?;
-        let override_path = core
-            .instance_path_override(instance_id, modlab_core::game_adapter::INSTANCE_ROOT_SLOT)
-            .ok()
-            .flatten()
-            .map(PathBuf::from);
-        fuse_path(stored, override_path).effective
-    });
-    let Some(root) = root else {
-        return Ok(MinecraftContentDto {
-            resource_packs: Vec::new(),
-            shader_packs: Vec::new(),
-            worlds: Vec::new(),
-            servers_dat_present: false,
-        });
+    let root = {
+        let core = state.core.lock().map_err(|e| e.to_string())?;
+        if !super::mods::has_page(
+            &core,
+            loadout_id,
+            modlab_core::game_adapter::GameSection::Packs,
+        )? {
+            return Ok(Default::default());
+        }
+        loadout::list(&core)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|branch| branch.id == loadout_id)
+            .and_then(|branch| {
+                modlab_core::instance_root::effective_instance_root(&core, branch.instance_id)
+            })
     };
-    Ok(MinecraftContentDto {
-        resource_packs: list_dir_names(&root.join("resourcepacks")),
-        shader_packs: list_dir_names(&root.join("shaderpacks")),
-        worlds: list_dir_names(&root.join("saves")),
-        servers_dat_present: root.join("servers.dat").is_file(),
-    })
-}
-
-/// Entry names directly inside `dir`, sorted, hidden entries skipped.
-/// Unreadable or missing directory → empty list: these feed views that
-/// should show "nothing here" rather than an error nobody can act on.
-fn list_dir_names(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| !n.starts_with('.'))
-        .collect();
-    names.sort_by_key(|n| n.to_lowercase());
-    names
+    Ok(root
+        .map(|root| modlab_game_minecraft::content::list_content(&root))
+        .unwrap_or_default())
 }
 
 /// The journal the transactions panel lists — what happened, when, and the

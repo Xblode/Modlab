@@ -36,35 +36,21 @@ use tauri::{Emitter, Manager, State};
 /// conflict scan and the entry table already carry, reshaped for
 /// `modlab_ai`. Read-only; recomputed per call like the conflict scan.
 fn loadout_facts(core: &Core, loadout_id: i64) -> Result<LoadoutFacts, String> {
-    let (game_id, name) = loadout::list(core)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|l| l.id == loadout_id)
-        .map(|l| (l.game_id, l.name))
-        .unwrap_or_else(|| ("?".to_string(), "?".to_string()));
-    let rows = loadout::entries(core, loadout_id).map_err(|e| e.to_string())?;
-    let report = conflicts::report_for_entries(&virtually_deployed_rows(&rows));
-    let mods = rows
-        .iter()
-        .map(|r| {
-            let share = report.mods.iter().find(|m| m.mod_id == r.mod_id);
-            ModFact {
-                name: r.name.clone(),
-                enabled: r.enabled,
-                wins: share.map(|m| m.wins).unwrap_or(0),
-                loses: share.map(|m| m.loses).unwrap_or(0),
-            }
-        })
-        .collect();
+    let scan = conflicts::scan_loadout(core, registry(), loadout_id).map_err(|e| e.to_string())?;
     Ok(LoadoutFacts {
-        game_id,
-        loadout_name: name,
-        mods,
-        unreadable: report
-            .unreadable
-            .iter()
-            .map(|(id, why)| format!("{id}: {why}"))
+        game_id: scan.game_id,
+        loadout_name: scan.loadout_name,
+        mods: scan
+            .mods
+            .into_iter()
+            .map(|m| ModFact {
+                name: m.name,
+                enabled: m.enabled,
+                wins: m.wins,
+                loses: m.loses,
+            })
             .collect(),
+        unreadable: scan.unreadable,
     })
 }
 
@@ -246,6 +232,86 @@ mod tests {
 
         for dir in [dir_a, dir_b] {
             let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The engine mod is listed (stored rows) but its facts are counted on
+    /// the part the game really layers (`Data\`): its file loses to a later
+    /// mod only if the virtual rule was applied.
+    #[test]
+    fn ai_facts_list_the_engine_mod_but_count_conflicts_on_its_data_part() {
+        let core = Core::open_in_memory().unwrap();
+        let lo = loadout::create(&core, "skyrimse", "Test").unwrap();
+        let skse = scratch("ai-skse");
+        fs::write(skse.join("skse64_loader.exe"), b"loader").unwrap();
+        fs::write(skse.join("skse64_1_7_104.dll"), b"runtime").unwrap();
+        fs::create_dir_all(skse.join("Data/Scripts")).unwrap();
+        fs::write(skse.join("Data/Scripts/Actor.pex"), b"a").unwrap();
+        let other = scratch("ai-skse-other");
+        fs::create_dir_all(other.join("Scripts")).unwrap();
+        fs::write(other.join("Scripts/Actor.pex"), b"b").unwrap();
+        let entry = |name: &str, path: &PathBuf| ImportEntry {
+            name: name.into(),
+            source_path: path.clone(),
+            enabled: true,
+            version: None,
+        };
+        loadout::import_mods(
+            &core,
+            lo.id,
+            &[entry("SKSE64", &skse), entry("Other", &other)],
+        )
+        .unwrap();
+
+        let facts = loadout_facts(&core, lo.id).unwrap();
+
+        assert_eq!(facts.total(), 2, "the engine row stays in the list");
+        let engine = facts.mods.iter().find(|m| m.name == "SKSE64").unwrap();
+        let later = facts.mods.iter().find(|m| m.name == "Other").unwrap();
+        assert_eq!((engine.wins, engine.loses), (0, 1));
+        assert_eq!((later.wins, later.loses), (1, 0));
+        for dir in [skse, other] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn ai_facts_of_an_unknown_branch_are_empty_placeholders() {
+        let core = Core::open_in_memory().unwrap();
+
+        let facts = loadout_facts(&core, 9999).unwrap();
+
+        assert_eq!(
+            (facts.game_id.as_str(), facts.loadout_name.as_str()),
+            ("?", "?")
+        );
+        assert!(facts.mods.is_empty());
+        assert!(facts.unreadable.is_empty());
+    }
+
+    #[test]
+    fn ai_facts_of_a_minecraft_branch_use_the_rows_as_stored() {
+        let core = Core::open_in_memory().unwrap();
+        let lo = loadout::create(&core, "minecraft", "Pack").unwrap();
+        let dir = scratch("ai-mc");
+        fs::write(dir.join("config.txt"), b"a").unwrap();
+        let other = scratch("ai-mc-other");
+        fs::write(other.join("config.txt"), b"b").unwrap();
+        let entry = |name: &str, path: &PathBuf| ImportEntry {
+            name: name.into(),
+            source_path: path.clone(),
+            enabled: true,
+            version: None,
+        };
+        loadout::import_mods(&core, lo.id, &[entry("A", &dir), entry("B", &other)]).unwrap();
+
+        let facts = loadout_facts(&core, lo.id).unwrap();
+
+        assert_eq!(facts.game_id, "minecraft");
+        let a = facts.mods.iter().find(|m| m.name == "A").unwrap();
+        assert_eq!((a.wins, a.loses), (0, 1), "rows counted as stored");
+        for d in [dir, other] {
+            let _ = fs::remove_dir_all(d);
         }
     }
 }

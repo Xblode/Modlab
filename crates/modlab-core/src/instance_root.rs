@@ -76,6 +76,21 @@ pub fn stored_instance_root(core: &Core, instance_id: i64) -> Result<Option<Path
         .map(PathBuf::from))
 }
 
+/// The folder an instance really uses: the human's override when there is
+/// one, else the stored folder. `None` when the instance has neither.
+/// A database error falls through to `None`, like `game_paths::resolve_slot`:
+/// a read that fails must not turn a view into an error.
+#[must_use]
+pub fn effective_instance_root(core: &Core, instance_id: i64) -> Option<PathBuf> {
+    let stored = stored_instance_root(core, instance_id).ok()?;
+    let override_path = core
+        .instance_path_override(instance_id, crate::game_adapter::INSTANCE_ROOT_SLOT)
+        .ok()
+        .flatten()
+        .map(PathBuf::from);
+    crate::game_adapter::fuse_path(stored, override_path).effective
+}
+
 /// The stored folder for `instance_id`, assigning one when the policy asks
 /// for a per-instance root and none is stored yet.
 ///
@@ -163,6 +178,38 @@ mod tests {
         assert_eq!(instance_slug("Foo Bar"), "foo-bar");
         assert_eq!(instance_slug("a/b:c*"), "abc");
         assert_eq!(instance_slug("***"), "instance");
+    }
+
+    #[test]
+    fn the_effective_root_is_the_override_else_the_stored_folder_else_nothing() {
+        let core = Core::open_in_memory().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let policy = InstanceRootPolicy::PerInstanceRoot {
+            dir_name: "minecraft",
+            subdirs: &["mods"],
+        };
+        let created = loadout::create_instance(&core, "minecraft", "Pack").unwrap();
+        assert_eq!(effective_instance_root(&core, created.instance_id), None);
+        assert_eq!(effective_instance_root(&core, 9999), None);
+
+        let stored = ensure_instance_root(&core, data.path(), created.instance_id, policy)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            effective_instance_root(&core, created.instance_id),
+            Some(stored)
+        );
+
+        core.set_instance_path_override(
+            created.instance_id,
+            crate::game_adapter::INSTANCE_ROOT_SLOT,
+            "D:/elsewhere",
+        )
+        .unwrap();
+        assert_eq!(
+            effective_instance_root(&core, created.instance_id),
+            Some(PathBuf::from("D:/elsewhere"))
+        );
     }
 
     #[test]
