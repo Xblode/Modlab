@@ -32,43 +32,13 @@ use std::time::{Duration, SystemTime};
 #[allow(unused_imports)]
 use tauri::{Emitter, Manager, State};
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DownloadsDirDto {
-    /// `<data root>/downloads` — where captures land absent any override.
-    pub default_path: String,
-    /// A human-set override, if any (Réglages → Général).
-    pub override_path: Option<String>,
-    /// `override_path` if set, `default_path` otherwise — the one value a
-    /// client actually displays.
-    pub effective: String,
-}
-
-fn downloads_dir_dto(state: &State<AppState>) -> Result<DownloadsDirDto, String> {
-    let core = state.core.lock().map_err(|e| e.to_string())?;
-    let default_path = crate::downloads::default_downloads_root(&state.data_root)
-        .display()
-        .to_string();
-    let override_path = core
-        .game_path_override(
-            crate::downloads::SETTINGS_SCOPE,
-            crate::downloads::DOWNLOADS_DIR_SLOT,
-        )
-        .map_err(|e| e.to_string())?;
-    let effective = override_path
-        .clone()
-        .unwrap_or_else(|| default_path.clone());
-    Ok(DownloadsDirDto {
-        default_path,
-        override_path,
-        effective,
-    })
-}
+use modlab_core::download_dirs::{self, DownloadsDirSetting};
 
 /// Read-only (Lecture tier, §7.2): what Réglages → Général shows.
 #[tauri::command]
-pub(crate) fn downloads_dir_setting(state: State<AppState>) -> Result<DownloadsDirDto, String> {
-    downloads_dir_dto(&state)
+pub(crate) fn downloads_dir_setting(state: State<AppState>) -> Result<DownloadsDirSetting, String> {
+    let core = state.core.lock().map_err(|e| e.to_string())?;
+    download_dirs::downloads_dir_setting(&core, &state.data_root).map_err(|e| e.to_string())
 }
 
 /// Point the downloads folder at a location the human chose — Mutation
@@ -78,34 +48,19 @@ pub(crate) fn downloads_dir_setting(state: State<AppState>) -> Result<DownloadsD
 pub(crate) fn set_downloads_dir_override(
     state: State<AppState>,
     path: String,
-) -> Result<DownloadsDirDto, String> {
-    let path = path.trim();
-    if path.is_empty() {
-        return Err("Le chemin ne peut pas être vide.".into());
-    }
-    {
-        let core = state.core.lock().map_err(|e| e.to_string())?;
-        core.set_game_path_override(
-            crate::downloads::SETTINGS_SCOPE,
-            crate::downloads::DOWNLOADS_DIR_SLOT,
-            path,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    downloads_dir_dto(&state)
+) -> Result<DownloadsDirSetting, String> {
+    let core = state.core.lock().map_err(|e| e.to_string())?;
+    let path = modlab_core::game_paths::clean_path(&path).map_err(|e| e.to_string())?;
+    crate::ipc_paths::validate_chosen_folder(std::path::Path::new(path))?;
+    download_dirs::set_downloads_dir(&core, path).map_err(|e| e.to_string())?;
+    download_dirs::downloads_dir_setting(&core, &state.data_root).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub(crate) fn clear_downloads_dir_override(
     state: State<AppState>,
-) -> Result<DownloadsDirDto, String> {
-    {
-        let core = state.core.lock().map_err(|e| e.to_string())?;
-        core.clear_game_path_override(
-            crate::downloads::SETTINGS_SCOPE,
-            crate::downloads::DOWNLOADS_DIR_SLOT,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    downloads_dir_dto(&state)
+) -> Result<DownloadsDirSetting, String> {
+    let core = state.core.lock().map_err(|e| e.to_string())?;
+    download_dirs::clear_downloads_dir(&core).map_err(|e| e.to_string())?;
+    download_dirs::downloads_dir_setting(&core, &state.data_root).map_err(|e| e.to_string())
 }

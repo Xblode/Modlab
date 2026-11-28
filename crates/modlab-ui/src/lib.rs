@@ -7,6 +7,8 @@ mod download_progress;
 pub mod downloads;
 mod ipc_paths;
 #[cfg(test)]
+mod lot_b_tests;
+#[cfg(test)]
 mod mod_table_tests;
 mod msa_store;
 mod paths;
@@ -238,27 +240,21 @@ pub(crate) fn open_core(data_root: &std::path::Path) -> Result<Core, String> {
     modlab_core::open_at(data_root).map_err(|e| e.to_string())
 }
 
-/// Existing instances that own a folder but were created before that folder
-/// was stored get one now. Jars already sitting in a global install are not
-/// moved. Shared-install games are left alone.
-fn backfill_instance_roots(core: &Core, data_root: &Path) -> Result<(), String> {
-    let mut seen = std::collections::HashSet::new();
-    for branch in loadout::list(core).map_err(|e| e.to_string())? {
-        if !seen.insert(branch.instance_id) {
-            continue;
+/// Give a folder to the instances that predate it (see
+/// `instance_root::backfill`). Failures are printed, and one failing
+/// instance does not stop the others.
+fn backfill_instance_roots(core: &Core, data_root: &Path) {
+    match modlab_core::instance_root::backfill(core, registry(), data_root) {
+        Ok(failures) => {
+            for failure in failures {
+                eprintln!(
+                    "[instance] dossier de l'instance {} : {}",
+                    failure.instance_id, failure.message
+                );
+            }
         }
-        let Some(adapter) = crate::adapter_by_id(&branch.game_id) else {
-            continue;
-        };
-        modlab_core::instance_root::ensure_instance_root(
-            core,
-            data_root,
-            branch.instance_id,
-            adapter.instance_root_policy(),
-        )
-        .map_err(|e| e.to_string())?;
+        Err(err) => eprintln!("[instance] {err}"),
     }
-    Ok(())
 }
 
 fn mc_loader_marker(data_root: &Path, loadout_id: i64) -> PathBuf {
@@ -867,9 +863,7 @@ pub fn run() {
     let data_root = resolve_data_root();
     let core = open_core(&data_root).expect("failed to open the ModLab engine");
     let _ = core.log_event("ui.started", "{}");
-    if let Err(err) = backfill_instance_roots(&core, &data_root) {
-        eprintln!("[instance] {err}");
-    }
+    backfill_instance_roots(&core, &data_root);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

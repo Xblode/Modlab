@@ -42,26 +42,12 @@ pub enum FinalizeOutcome {
     Abandoned,
 }
 
-/// Not a real game id — the key the downloads-root override is filed under
-/// in the same `game_path_override` table a real game's path overrides use
-/// (generic `(game_id, slot_id) -> path`, reused rather than duplicated for
-/// one more setting).
-pub const SETTINGS_SCOPE: &str = "_app";
-pub const DOWNLOADS_DIR_SLOT: &str = "downloads_dir";
-
-/// Where captures land absent any override.
-pub fn default_downloads_root(data_root: &Path) -> PathBuf {
-    data_root.join("downloads")
-}
-
-/// The downloads root a human chose from Réglages, or the default.
-pub fn resolve_downloads_root(core: &Core, data_root: &Path) -> PathBuf {
-    core.game_path_override(SETTINGS_SCOPE, DOWNLOADS_DIR_SLOT)
-        .ok()
-        .flatten()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_downloads_root(data_root))
-}
+// The downloads root and per-game folder live in the Core (`download_dirs`);
+// re-exported so the capture code keeps its paths.
+pub use modlab_core::download_dirs::{
+    default_downloads_root, downloads_dir, resolve_downloads_root, DOWNLOADS_DIR_SLOT,
+    SETTINGS_SCOPE,
+};
 
 /// Emitted the moment a transfer is filed into a loadout, before the file
 /// has arrived. The Mods table listens and refreshes.
@@ -128,41 +114,6 @@ pub struct InFlight {
     pub file_name: String,
     pub url: String,
     pub path: PathBuf,
-}
-
-/// Where captures for `game_id` land under `root` (itself already resolved —
-/// the override from Réglages, or `default_downloads_root`) — ranged by game
-/// so a shared downloads folder doesn't become one flat pile. `None`/empty
-/// `game_id` (no active game when the browser was opened) files under
-/// `_non-classes` rather than the root itself, so it's still obviously a
-/// bucket to sort later rather than looking like every other game's files.
-///
-/// Absolute, with native separators, both non-negotiable: WebView2 refuses a
-/// relative destination outright and is unhappy with the mixed `C:/a\b` form
-/// that comes out of joining onto a forward-slash root. `resolve_data_root`
-/// can legitimately return a relative `.modlab-dev`, so this cannot assume
-/// it was handed an absolute path.
-pub fn downloads_dir(root: &Path, game_id: Option<&str>) -> PathBuf {
-    let sub = game_id.filter(|g| !g.is_empty()).unwrap_or("_non-classes");
-    let dir = root.join(sub);
-    let absolute = if dir.is_absolute() {
-        dir
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(&dir))
-            .unwrap_or(dir)
-    };
-    native_separators(absolute)
-}
-
-#[cfg(windows)]
-fn native_separators(path: PathBuf) -> PathBuf {
-    PathBuf::from(path.to_string_lossy().replace('/', "\\"))
-}
-
-#[cfg(not(windows))]
-fn native_separators(path: PathBuf) -> PathBuf {
-    path
 }
 
 /// Pick the name the file gets on disk, avoiding collisions by suffixing

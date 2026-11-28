@@ -113,7 +113,7 @@ flowchart LR
     DL --> LIB
 ```
 
-Le module `store` n'est appelé que par la CLI (écart E9). Flèches : dépendances principales. Ajoutés le 28 nov. (lot A, logique sortie de l'hôte) : `adapter_registry` (registre des jeux), `game_paths` (chemins effectifs), `dependencies` (analyse des dépendances) ; `conflicts` et `mod_config` portent aussi les vues lues par l'interface. Point d'extension `GameAdapter::virtual_rows` (lignes virtuelles d'un moteur ou loader ; Skyrim l'utilise pour SKSE).
+Le module `store` n'est appelé que par la CLI (écart E9). Flèches : dépendances principales. Ajoutés le 28 nov. (lot B) : `game_locations` (les 4 emplacements d'un jeu), `download_dirs`, `dir_listing` ; `game_paths` et `instance_root` portent aussi les écritures de chemin, dans l'ordre sûr vérifier → créer → enregistrer → journaliser. Ajoutés le 28 nov. (lot A, logique sortie de l'hôte) : `adapter_registry` (registre des jeux), `game_paths` (chemins effectifs), `dependencies` (analyse des dépendances) ; `conflicts` et `mod_config` portent aussi les vues lues par l'interface. Point d'extension `GameAdapter::virtual_rows` (lignes virtuelles d'un moteur ou loader ; Skyrim l'utilise pour SKSE).
 
 ### 3.2 Adaptateurs de jeu
 

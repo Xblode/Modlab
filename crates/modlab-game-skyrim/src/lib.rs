@@ -18,6 +18,7 @@ pub mod tool_archive;
 #[cfg(windows)]
 pub mod usvfs;
 pub mod vanilla;
+pub mod vanilla_scan;
 
 use modlab_core::game_adapter::{
     ArchiveSource, CategoryHint, ClassifiedTool, DependencyMod, GameAdapter, GameCategory,
