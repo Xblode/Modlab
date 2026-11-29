@@ -17,10 +17,14 @@ export function BrowserNewTab({
   homepage,
   favorites,
   onNavigate,
+  onOpenConsole,
+  onOpenChat,
 }: {
   homepage: WebHomepage;
   favorites: readonly BrowseSite[];
   onNavigate: (url: string) => void;
+  onOpenConsole?: () => void;
+  onOpenChat?: () => void;
 }) {
   const [query, setQuery] = useState("");
 
@@ -49,7 +53,7 @@ export function BrowserNewTab({
             aria-label="Recherche"
           />
         </form>
-        {favorites.length > 0 ? (
+        {favorites.length > 0 || onOpenConsole || onOpenChat ? (
           <div className="browser-newtab-shortcuts" role="list">
             {favorites.map((site) => (
               <button
@@ -66,6 +70,32 @@ export function BrowserNewTab({
                 <span className="browser-newtab-tile-label">{site.label}</span>
               </button>
             ))}
+            {onOpenConsole ? (
+              <button
+                type="button"
+                className="browser-newtab-tile"
+                role="listitem"
+                onClick={onOpenConsole}
+              >
+                <span className="browser-newtab-tile-ico" aria-hidden="true">
+                  <Ico name="term" />
+                </span>
+                <span className="browser-newtab-tile-label">Console</span>
+              </button>
+            ) : null}
+            {onOpenChat ? (
+              <button
+                type="button"
+                className="browser-newtab-tile"
+                role="listitem"
+                onClick={onOpenChat}
+              >
+                <span className="browser-newtab-tile-ico" aria-hidden="true">
+                  <Ico name="sparkle" />
+                </span>
+                <span className="browser-newtab-tile-label">Chat</span>
+              </button>
+            ) : null}
           </div>
         ) : null}
         <div className="browser-newtab-home">

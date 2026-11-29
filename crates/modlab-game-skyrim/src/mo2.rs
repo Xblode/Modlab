@@ -340,13 +340,13 @@ mod tests {
         let (created, imported) =
             import_into(&core, profile.path(), mods.path(), "Main 2026").unwrap();
 
-        assert_eq!(created.name, "Main 2026");
+        assert_eq!(created.instance_name, "Main 2026");
         assert_eq!(imported, 2, "the informational DLC line is skipped");
 
         let listed = loadout::list(&core).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].game_id, "skyrimse");
-        assert_eq!(listed[0].name, "Main 2026");
+        assert_eq!(listed[0].instance_name, "Main 2026");
 
         // Read back through the Core to assert what was actually stored,
         // lowest priority first (reverse of modlist.txt), enabled flag preserved.

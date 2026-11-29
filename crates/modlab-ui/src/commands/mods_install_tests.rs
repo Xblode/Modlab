@@ -654,3 +654,116 @@ fn t8_a_content_root_outside_this_mods_stage_is_refused() {
     env.install(mod_id, loadout_id, &content, &["s0-g0-p0"], true)
         .unwrap();
 }
+
+// ------------------------------------------- C2-0: Désinstaller, Supprimer, Activer
+
+/// Characterization (C2-0), Skyrim, whole `uninstall_mod` command body: the
+/// extracted folder goes to the trash, the row is archived again and points
+/// back at its archive, and the archive file is untouched.
+#[test]
+fn c2_skyrim_uninstall_archives_the_row_trashes_the_folder_and_keeps_the_archive() {
+    let env = env();
+    let loadout_id = env.skyrim();
+    let mod_id = env.archived(loadout_id, "mod.zip", |path| write_placeholder(path));
+    let archive = env.root().join("downloads").join("mod.zip");
+    let content = env.staging(mod_id);
+    write_tree(&content, &[("meshes/a.nif", "mesh")]);
+    env.install(mod_id, loadout_id, &content, &[], false)
+        .unwrap();
+    assert!(env.mod_dir(mod_id).join("meshes").join("a.nif").is_file());
+
+    run_uninstall(&env.state, mod_id, loadout_id).unwrap();
+
+    assert!(!env.mod_dir(mod_id).exists(), "the folder left mods/<id>");
+    assert!(env.trash_holds("a.nif"), "and went to the trash");
+    assert!(archive.is_file(), "the archive stays on disk");
+    assert_eq!(env.status(loadout_id, mod_id), loadout::STATUS_ARCHIVED);
+    let core = env.state.core.lock().unwrap();
+    let row = loadout::entries(&core, loadout_id)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.mod_id == mod_id)
+        .unwrap();
+    assert_eq!(row.source_path, archive, "the row points at the archive");
+}
+
+/// Characterization (C2-0), Minecraft: Désactiver then Désinstaller. The
+/// record still names `x.jar` while the file is `x.jar.disabled`, so the
+/// renamed jar is NOT trashed: the row is archived but the jar stays in the
+/// instance `mods/`. Current behavior, to change in C2a/C2b (bug).
+#[test]
+fn c2_minecraft_disable_then_uninstall_leaves_the_disabled_jar_in_mods() {
+    let env = env();
+    let loadout_id = env.minecraft();
+    let mod_id = env.archived(loadout_id, "iris.jar", |path| write_placeholder(path));
+    let archive = env.root().join("downloads").join("iris.jar");
+    env.install(mod_id, loadout_id, &archive, &[], false)
+        .unwrap();
+    let installed = {
+        let core = env.state.core.lock().unwrap();
+        loadout::entries(&core, loadout_id).unwrap()[0]
+            .source_path
+            .clone()
+    };
+    let mods = installed.parent().unwrap().to_path_buf();
+    {
+        let core = env.state.core.lock().unwrap();
+        assert!(
+            modlab_game_minecraft::instance::set_mod_enabled(&core, loadout_id, mod_id, false)
+                .unwrap()
+        );
+    }
+    let disabled = mods.join("iris.jar.disabled");
+    assert!(disabled.is_file());
+
+    run_uninstall(&env.state, mod_id, loadout_id).unwrap();
+
+    assert_eq!(env.status(loadout_id, mod_id), loadout::STATUS_ARCHIVED);
+    // Current behavior, to change in C2a/C2b: the renamed jar is left behind.
+    assert!(disabled.is_file(), "iris.jar.disabled stays in mods/");
+    assert!(!env.trash_holds("iris.jar.disabled"));
+    assert!(
+        env.trash_holds(&format!("mod-{mod_id}.txt")),
+        "only the placed-files record went to the trash"
+    );
+    assert!(archive.is_file(), "the archive stays");
+}
+
+/// Characterization (C2-0), Skyrim: `delete_mod` is a Tauri command, so it is
+/// not callable here. It never calls `claim_mod`, and the two steps it runs
+/// for Skyrim (`sync_engine_mod_direct_install`, `download::remove`) check no
+/// busy flag: Supprimer is accepted while an install holds the mod's claim.
+/// Current behavior, to change in C2a/C2b. This runs the Skyrim body of the
+/// command; the wrapper itself would need Tauri's `test` feature.
+#[test]
+fn c2_skyrim_delete_is_not_refused_while_an_install_holds_the_mod_claim() {
+    let env = env();
+    let loadout_id = env.skyrim();
+    let mod_id = env.archived(loadout_id, "mod.zip", |path| write_placeholder(path));
+    let content = env.staging(mod_id);
+    write_tree(&content, &[("meshes/a.nif", "mesh")]);
+    env.install(mod_id, loadout_id, &content, &[], false)
+        .unwrap();
+
+    let claim = env.state.claim_mod(mod_id).unwrap();
+    assert!(
+        env.state.claim_mod(mod_id).is_err(),
+        "an install or uninstall would be refused here"
+    );
+    {
+        let core = env.state.core.lock().unwrap();
+        // The body of `delete_mod` for a non-Minecraft game.
+        let mut guard =
+            sync_engine_mod_direct_install(&core, &env.state, loadout_id, mod_id, false).unwrap();
+        download::remove(&core, mod_id).unwrap();
+        if let Some(g) = guard.as_mut() {
+            g.commit();
+        }
+        assert!(loadout::entries(&core, loadout_id).unwrap().is_empty());
+    }
+    drop(claim);
+
+    // Nothing left disk: the extracted folder and the archive both stay.
+    assert!(env.mod_dir(mod_id).join("meshes").join("a.nif").is_file());
+    assert!(env.root().join("downloads").join("mod.zip").is_file());
+}

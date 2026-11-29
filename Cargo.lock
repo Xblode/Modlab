@@ -2661,6 +2661,7 @@ dependencies = [
  "md5",
  "modlab-core",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha1",

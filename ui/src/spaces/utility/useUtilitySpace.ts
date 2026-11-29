@@ -61,9 +61,20 @@ export type UseUtilitySpaceParams = {
 export function useUtilitySpace(params: UseUtilitySpaceParams) {
   const { initialMemory, activeLoadout, selectedMod, setSnap, setToast, setSelectedMod } = params;
 
-  const [pane, setPane] = useState<RightPaneState>(() => initialRightPane(initialMemory));
+  const [pane, setPaneRaw] = useState<RightPaneState>(() => initialRightPane(initialMemory));
   const paneRef = useRef(pane);
   paneRef.current = pane;
+  /**
+   * Is the column on screen? Retracting only clears this flag: tabs, active tab
+   * and Web pages stay in `pane` / `webPages`, and RightPanel stays mounted
+   * (hidden), so Chat draft, Console and the browser keep their state.
+   */
+  const [open, setOpen] = useState(() => pane.tabs.length > 0);
+  /** Any direct change of the strip shows the column again. */
+  const setPane: typeof setPaneRaw = (update) => {
+    setPaneRaw(update);
+    setOpen(true);
+  };
 
   const [webPages, setWebPages] = useState<WebPageTab[]>([]);
   const webPagesRef = useRef(webPages);
@@ -103,6 +114,20 @@ export function useUtilitySpace(params: UseUtilitySpaceParams) {
     setPane((prev) => ({ tabs: withRightTabs(prev.tabs, [tab]), active: tab }));
   }
 
+  /**
+   * Titlebar Web icon: no Web tab yet → create one; otherwise show the column
+   * on the last Web tab used (never creates a tab).
+   */
+  function showWeb() {
+    const pages = webPagesRef.current;
+    if (pages.length === 0) {
+      openWeb();
+      return;
+    }
+    const page = pages.find((p) => p.id === lastWebPageIdRef.current) ?? pages[pages.length - 1];
+    focusTab(webTabId(page.id));
+  }
+
   function updateWebPage(pageId: string, url: string, title?: string) {
     setWebPages((prev) =>
       prev.map((p) =>
@@ -121,37 +146,29 @@ export function useUtilitySpace(params: UseUtilitySpaceParams) {
     setPane((prev) => dropRightTab(prev, id));
   }
 
-  function closeRightPane() {
-    if (webPagesRef.current.length > 0) void browserHide();
-    setWebPages([]);
-    setPane({ tabs: [], active: null });
+  /** Retract the column. Tabs and Web pages are kept; the native browser is only hidden. */
+  function retractPane() {
+    setOpen(false);
   }
 
-  function toggleRight(id: RightTab) {
-    const current = paneRef.current;
-    if (current.active === id) {
-      closeRight(id);
-      return;
-    }
+  /** Show the column on `id`, adding it only if it is not in the strip yet (one tab per kind). */
+  function focusTab(id: RightTab) {
     setPane((prev) => ({ tabs: withRightTabs(prev.tabs, [id]), active: id }));
   }
 
   function openMod(id: number) {
     setSelectedMod(id);
-    setPane((prev) => ({
-      tabs: withRightTabs(prev.tabs, ["info"]),
-      active: "info",
-    }));
+    focusTab("info");
   }
 
-  /** Open / focus the Chat tab without toggling it closed. */
+  /** Open the column on the one Chat tab (created if missing). */
   function openChat() {
-    setPane((prev) => ({ tabs: withRightTabs(prev.tabs, ["claude"]), active: "claude" }));
+    focusTab("claude");
   }
 
-  /** Open / focus Console without toggling it closed (used when Jouer starts). */
+  /** Open the column on the one Console tab (created if missing). */
   function openConsole() {
-    setPane((prev) => ({ tabs: withRightTabs(prev.tabs, ["console"]), active: "console" }));
+    focusTab("console");
   }
 
   /**
@@ -220,6 +237,7 @@ export function useUtilitySpace(params: UseUtilitySpaceParams) {
 
   return {
     pane,
+    open,
     setPane,
     paneRef,
     webPages,
@@ -234,9 +252,10 @@ export function useUtilitySpace(params: UseUtilitySpaceParams) {
     chatTags,
     chatFocusNonce,
     openWeb,
+    showWeb,
     closeRight,
-    closeRightPane,
-    toggleRight,
+    retractPane,
+    focusTab,
     openChat,
     openConsole,
     openMod,

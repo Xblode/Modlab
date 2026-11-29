@@ -670,3 +670,55 @@ fn way_in_the_browser_download_of_a_big_texture_pack_is_installed() {
     assert_eq!(placed.outcome, "installed", "{placed:?}");
     assert_pack_settled(&env, lo, mod_id, "Faithful-64x.zip", "resource");
 }
+
+/// Characterization (C2-0): a pack whose `placed/mod-N.txt` is empty.
+/// Désinstaller sends only the (empty) record to the trash; the placed pack
+/// stays in the instance although the row goes back to archived. Current
+/// behavior, to change in C2a.
+#[test]
+fn c2_uninstalling_a_pack_with_an_empty_record_leaves_the_pack_in_the_instance() {
+    let env = env();
+    let lo = env.minecraft("Un");
+    let mod_id = env.archived(lo, "Faithful.zip", texture_zip);
+    assert_eq!(
+        settle_now(&env.state, mod_id, lo).unwrap().outcome,
+        "installed"
+    );
+    let placed = env
+        .instance_root(lo)
+        .join("resourcepacks")
+        .join("Faithful.zip");
+    let record = env.root().join("placed").join(format!("mod-{mod_id}.txt"));
+    assert!(placed.is_file() && record.is_file());
+    fs::write(&record, b"").unwrap();
+
+    commands::mods::run_uninstall(&env.state, mod_id, lo).unwrap();
+
+    assert!(placed.is_file(), "the pack stays in resourcepacks/");
+    assert!(!record.exists(), "only the record went to the trash");
+    assert_eq!(env.packs(lo)[0].status, "archived");
+}
+
+/// Characterization (C2-0): with no record at all, the pack is found through
+/// the row's `source_path` (it sits under `instances/`) and goes to the trash.
+#[test]
+fn c2_uninstalling_a_pack_with_no_record_trashes_it_through_the_source_path() {
+    let env = env();
+    let lo = env.minecraft("Un");
+    let mod_id = env.archived(lo, "Faithful.zip", texture_zip);
+    assert_eq!(
+        settle_now(&env.state, mod_id, lo).unwrap().outcome,
+        "installed"
+    );
+    let placed = env
+        .instance_root(lo)
+        .join("resourcepacks")
+        .join("Faithful.zip");
+    fs::remove_file(env.root().join("placed").join(format!("mod-{mod_id}.txt"))).unwrap();
+
+    commands::mods::run_uninstall(&env.state, mod_id, lo).unwrap();
+
+    assert!(!placed.exists(), "the pack left the instance");
+    assert!(env.root().join("downloads").join("Faithful.zip").is_file());
+    assert_eq!(env.packs(lo)[0].status, "archived");
+}

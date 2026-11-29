@@ -232,7 +232,9 @@ export function LayoutShell({
 
           {columnRight ? (
             <>
+              {/* Retracted column stays mounted (tabs keep state) but has no handle. */}
               <div
+                hidden={!rightOpen}
                 className="col-resize col-resize-utility"
                 role="separator"
                 aria-orientation="vertical"

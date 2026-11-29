@@ -1018,4 +1018,86 @@ mod tests {
             Some(GameSection::Packs)
         );
     }
+
+    /// Characterization (C2-0): after Désactiver, the record still names
+    /// `x.jar` while the file on disk is `x.jar.disabled`. `retract` drops the
+    /// missing name and lists only the record file, so the renamed jar is not
+    /// among the files to trash. Current behavior, to change in C2a.
+    #[test]
+    fn retract_after_a_disable_lists_the_record_but_not_the_renamed_jar() {
+        let data = tempfile::tempdir().unwrap();
+        let mods = data.path().join("instances").join("minecraft").join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let jar = mods.join("sodium.jar");
+        fs::write(&jar, b"jar").unwrap();
+        let record = write_record(data.path(), 7, std::slice::from_ref(&jar)).unwrap();
+        let disabled = mods.join("sodium.jar.disabled");
+        fs::rename(&jar, &disabled).unwrap();
+
+        // The row's source_path follows the rename (see `set_mod_enabled`).
+        let listed = retract(data.path(), 7, &disabled).expect("the record is listed");
+
+        assert_eq!(listed, vec![record]);
+        assert!(!listed.contains(&disabled), "the .disabled jar is missed");
+    }
+
+    /// Characterization (C2-0): a pack whose `placed/mod-N.txt` is EMPTY.
+    /// The empty record is itself a file, so the list is not empty and the
+    /// fallback on `source_path` never runs: only the record would go to the
+    /// trash and the placed pack stays in the instance. Current behavior,
+    /// to change in C2a.
+    #[test]
+    fn retract_with_an_empty_record_lists_only_the_record_not_the_pack() {
+        let data = tempfile::tempdir().unwrap();
+        let packs = data
+            .path()
+            .join("instances")
+            .join("minecraft")
+            .join("resourcepacks");
+        fs::create_dir_all(&packs).unwrap();
+        let pack = packs.join("faithful.zip");
+        fs::write(&pack, b"zip").unwrap();
+        let record = record_path(data.path(), 3);
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        fs::write(&record, b"").unwrap();
+
+        let listed = retract(data.path(), 3, &pack).expect("the record is listed");
+
+        assert_eq!(listed, vec![record]);
+    }
+
+    /// Characterization (C2-0): with NO record, the placed pack is found only
+    /// through `source_path`, and only when it sits under `instances/`.
+    /// Anything else gives `None`: nothing to trash. Current behavior, to
+    /// change in C2a.
+    #[test]
+    fn retract_without_a_record_falls_back_on_a_source_inside_instances_only() {
+        let data = tempfile::tempdir().unwrap();
+        let packs = data
+            .path()
+            .join("instances")
+            .join("minecraft")
+            .join("shaderpacks");
+        fs::create_dir_all(&packs).unwrap();
+        let pack = packs.join("complementary.zip");
+        fs::write(&pack, b"zip").unwrap();
+        assert!(!record_path(data.path(), 4).exists());
+
+        assert_eq!(retract(data.path(), 4, &pack), Some(vec![pack.clone()]));
+
+        let downloads = data.path().join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let archive = downloads.join("complementary.zip");
+        fs::write(&archive, b"zip").unwrap();
+        assert_eq!(
+            retract(data.path(), 4, &archive),
+            None,
+            "a source outside instances/ is never listed"
+        );
+        assert_eq!(
+            retract(data.path(), 4, &packs.join("gone.zip")),
+            None,
+            "nor a source that is not a file"
+        );
+    }
 }

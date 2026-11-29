@@ -483,6 +483,7 @@ impl Core {
              CREATE INDEX IF NOT EXISTS download_archive_id ON download(archive_id);",
         )?;
         self.backfill_instances()?;
+        loadout::rename_base_branches(self)?;
         archives::migrate_existing(self, backup.as_ref())?;
         // A verification the previous run did not finish must not leave a row
         // stuck in `hashing` (and its mod uninstallable).
@@ -503,11 +504,9 @@ impl Core {
     /// trash stays in the trash). Re-opening is a no-op once `instance_id`
     /// is set.
     ///
-    /// A later "create instance" from the UI is different: the instance gets
-    /// the name the human typed and the branch is named `principale`
-    /// (`loadout::create_instance`). `loadout::create` (CLI, imports, tests)
-    /// still makes one instance whose branch keeps the given name, so each
-    /// call stays its own instance.
+    /// The backfilled branch keeps the loadout's name here; the step that
+    /// follows (`loadout::rename_base_branches`) renames it to `main` when it
+    /// carries its instance's name. New instances always start on `main`.
     fn backfill_instances(&self) -> Result<()> {
         let mut stmt = self.db.prepare(
             "SELECT id, game_id, name, deleted_at FROM loadout \
@@ -2030,7 +2029,10 @@ mod tests {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .expect("the pre-existing row survives the migration");
-        assert_eq!(name, "Main 2026");
+        assert_eq!(
+            name, "main",
+            "base branch named like its instance becomes main"
+        );
         assert_eq!(channel, "stable", "NOT NULL DEFAULT backfills old rows");
     }
 
@@ -2107,8 +2109,11 @@ mod tests {
             .unwrap()
         };
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].1, "Main 2026", "the branch keeps the loadout name");
-        assert_eq!(rows[1].1, "Labo météo");
+        assert_eq!(
+            rows[0].1, "main",
+            "the branch named like its instance becomes main"
+        );
+        assert_eq!(rows[1].1, "main");
         assert_eq!(rows[0].3, "Main 2026", "the instance copies that name");
         assert_eq!(rows[1].3, "Labo météo");
         assert_ne!(

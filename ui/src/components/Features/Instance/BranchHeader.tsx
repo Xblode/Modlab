@@ -21,6 +21,8 @@ type Props = {
   onUnwired: (label: string) => void;
   /** No instance yet: the empty state creates one, it does not invent a branch. */
   onCreateInstance: () => void;
+  /** Renames the instance (the title is edited in place). */
+  onRenameInstance: (name: string) => void;
   mcLoaderFacts?: HeaderFact[];
 };
 
@@ -37,6 +39,7 @@ export function BranchHeader({
   onOpenWeb,
   onUnwired,
   onCreateInstance,
+  onRenameInstance,
   mcLoaderFacts = [],
 }: Props) {
   const facts: HeaderFact[] = loadout
@@ -54,7 +57,7 @@ export function BranchHeader({
   return (
     <div className="mods-head">
       {loadout ? (
-        <PageHero name={loadout.instanceName} facts={facts} />
+        <PageHero name={loadout.instanceName} facts={facts} onRename={onRenameInstance} />
       ) : (
         <div className="ghero">
           <SideEmpty

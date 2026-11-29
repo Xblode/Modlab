@@ -21,7 +21,6 @@ import { DownloadsPanel } from "./components/Features/Transactions/DownloadsPane
 import {
   isWebTab,
   RightPanel,
-  withRightTabs,
 } from "./components/Features/Inspector/RightPanel";
 import { CommandPalette, type PaletteItem } from "./components/Features/CommandPalette/CommandPalette";
 import { CreateLoadoutDialog } from "./components/Features/LoadoutDialogs/CreateLoadoutDialog";
@@ -169,10 +168,12 @@ export default function App() {
     setSiteFavoriteIds(toggleBrowseSiteFavorite(activeGameId, siteId));
   }
 
+  const panelShown = utility.open && utility.pane.tabs.length > 0;
+
   function handleTitleWebClick() {
-    // Titlebar Web opens the utility drawer on a new-tab page — never the
-    // favourite-site picker (that stays on « + Ajouter un mod » only).
-    utility.openWeb(NEW_TAB_URL);
+    // Titlebar Web: no Web tab → new-tab page; else back to the last Web tab.
+    // Never the favourite-site picker (that stays on « + Ajouter un mod »).
+    utility.showWeb();
   }
 
   function refreshSiteFavorites() {
@@ -256,8 +257,9 @@ export default function App() {
         label: "Basculer le panneau droit",
         icon: "layers",
         run: () => {
-          if (utility.paneRef.current.tabs.length > 0) utility.closeRightPane();
-          else utility.setPane({ tabs: ["info"], active: "info" });
+          if (utility.open && utility.paneRef.current.tabs.length > 0) utility.retractPane();
+          else if (utility.paneRef.current.tabs.length > 0) utility.setPane((prev) => prev);
+          else utility.focusTab("info");
         },
       },
       {
@@ -276,10 +278,7 @@ export default function App() {
         label: "Demander à l'IA locale…",
         icon: "sparkle",
         run: () => {
-          utility.setPane((prev) => ({
-            tabs: withRightTabs(prev.tabs, ["claude"]),
-            active: "claude",
-          }));
+          utility.openChat();
         },
       },
     ];
@@ -330,15 +329,15 @@ export default function App() {
 
   return (
     <LayoutShell
-      rightOpen={utility.pane.tabs.length > 0}
-      utilityColumn={utility.pane.tabs.length > 0}
+      rightOpen={panelShown}
+      utilityColumn={panelShown}
       running={instance.running}
-      webActive={utility.pane.active != null && isWebTab(utility.pane.active)}
-      aiActive={utility.pane.active === "claude"}
-      consoleActive={utility.pane.active === "console"}
+      webActive={panelShown && utility.pane.active != null && isWebTab(utility.pane.active)}
+      aiActive={panelShown && utility.pane.active === "claude"}
+      consoleActive={panelShown && utility.pane.active === "console"}
       onOpenWeb={handleTitleWebClick}
-      onOpenAi={() => utility.toggleRight("claude")}
-      onOpenConsole={() => utility.toggleRight("console")}
+      onOpenAi={utility.openChat}
+      onOpenConsole={utility.openConsole}
       hideTabs={nav.act === "settings" || nav.act === "profile" || nav.act === "community"}
       tabs={nav.tabs}
       currentTab={nav.currentTab}
@@ -360,6 +359,7 @@ export default function App() {
             onOpenWeb={(url) => utility.openWeb(url)}
             onUnwired={instance.unwired}
             onCreateInstance={() => instance.setCreateOpen(true)}
+            onRenameInstance={(name) => void instance.renameActiveLoadout(name)}
           />
         ) : null
       }
@@ -457,11 +457,12 @@ export default function App() {
         utility.pane.tabs.length > 0 ? (
           <RightPanel
             className="utility-col"
+            open={utility.open}
             tabs={utility.pane.tabs}
             active={utility.pane.active}
             onFocus={(id) => utility.setPane((prev) => ({ ...prev, active: id }))}
             onCloseTab={utility.closeRight}
-            onClosePane={utility.closeRightPane}
+            onClosePane={utility.retractPane}
             mod={mods.selectedRow}
             conflicts={mods.modConflict}
             dependencies={
@@ -494,7 +495,11 @@ export default function App() {
                   }
                   gameId={session.activeGame?.id ?? null}
                   games={session.games}
-                  visible={utility.pane.active != null && isWebTab(utility.pane.active)}
+                  visible={
+                    utility.open && utility.pane.active != null && isWebTab(utility.pane.active)
+                  }
+                  onOpenConsole={utility.openConsole}
+                  onOpenChat={utility.openChat}
                   favoriteSiteIds={siteFavoriteIds}
                   onFavoriteChange={refreshSiteFavorites}
                 />
@@ -507,7 +512,7 @@ export default function App() {
               if (mods.selectedRow) void mods.setCategoryFor(mods.selectedRow, category);
             }}
             onOpenWeb={() => utility.openWeb(NEW_TAB_URL)}
-            onOpenConsole={() => utility.toggleRight("console")}
+            onOpenConsole={utility.openConsole}
             onOpenChat={utility.openChat}
             running={instance.running}
             gameName={session.activeGame?.name ?? null}

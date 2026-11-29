@@ -276,7 +276,7 @@ export async function createLoadout(
     return {
       id,
       gameId,
-      name: "principale",
+      name: "main",
       instanceId: id,
       instanceName: cleanName,
       modCount: 0,
@@ -2296,7 +2296,7 @@ function mockSnapshot(): ShellSnapshot {
       {
         id: 1,
         gameId: "skyrimse",
-        name: "principale",
+        name: "main",
         instanceId: 1,
         instanceName: "Main 2026",
         modCount: 10,
@@ -2322,7 +2322,7 @@ function mockSnapshot(): ShellSnapshot {
       {
         id: 2,
         gameId: "skyrimse",
-        name: "principale",
+        name: "main",
         instanceId: 2,
         instanceName: "Labo météo",
         modCount: 7,
@@ -2335,7 +2335,7 @@ function mockSnapshot(): ShellSnapshot {
       {
         id: 3,
         gameId: "skyrimse",
-        name: "principale",
+        name: "main",
         instanceId: 3,
         instanceName: "Bench FG",
         modCount: 4,
@@ -2348,7 +2348,7 @@ function mockSnapshot(): ShellSnapshot {
       {
         id: 4,
         gameId: "minecraft",
-        name: "principale",
+        name: "main",
         instanceId: 4,
         instanceName: "Survie Fabric 1.21",
         modCount: 14,

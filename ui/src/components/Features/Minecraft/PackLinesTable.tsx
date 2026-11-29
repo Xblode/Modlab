@@ -1,6 +1,6 @@
 import { Ico } from "../../../Ico";
 import type { PackLine } from "../../../api";
-import { Button } from "../../ui";
+import { Checkbox } from "../../ui";
 
 /** Same family as the folder table: icon, name, state, one action. */
 const COLS = "28px minmax(200px, 1fr) 128px 120px";
@@ -147,8 +147,22 @@ function GroupBlock({
               className="row"
               style={{ display: "grid", gridTemplateColumns: COLS }}
             >
-              <div className="num">
-                <Ico name={group.icon} />
+              <div className="num" data-tip={line.modId == null ? "Posé à la main" : undefined}>
+                <Checkbox
+                  variant="mod"
+                  checked={line.installed}
+                  disabled={line.modId == null || busy}
+                  aria-label={line.name}
+                  title={
+                    line.modId == null
+                      ? "Posé à la main"
+                      : line.installed
+                        ? "Retirer de l’instance : le pack revient à l’archive"
+                        : "Installer dans cette instance"
+                  }
+                  onToggle={() => (line.installed ? onUninstall(line) : onInstall(line))}
+                  stopPropagation
+                />
               </div>
               <div className="nm">
                 <span className="t">{line.name}</span>
@@ -156,27 +170,7 @@ function GroupBlock({
               <div className="src">
                 {line.modId == null ? "Sur disque" : line.installed ? "Installé" : "Archive"}
               </div>
-              <div className="end">
-                {line.modId == null ? null : line.installed ? (
-                  <Button
-                    variant="sm"
-                    disabled={busy}
-                    title="Retirer de l’instance : le pack revient à l’archive"
-                    onClick={() => onUninstall(line)}
-                  >
-                    Désinstaller
-                  </Button>
-                ) : (
-                  <Button
-                    variant="sm"
-                    disabled={busy}
-                    title="Installer dans cette instance"
-                    onClick={() => onInstall(line)}
-                  >
-                    Installer
-                  </Button>
-                )}
-              </div>
+              <div className="end"></div>
             </div>
           );
         })

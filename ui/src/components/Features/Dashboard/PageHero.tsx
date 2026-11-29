@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode, type RefObject } from "react";
+import { useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { Ico } from "../../../Ico";
 import { PopoverMenu, PopoverMenuItem, PopoverMenuSep } from "../../ui";
 
@@ -34,7 +34,26 @@ export type HeaderFact = {
 type Props = {
   name: string;
   facts: readonly HeaderFact[];
+  /** When set, a click on the name turns it into an input (Entrée or blur
+   * saves, Échap cancels, an empty name is refused). */
+  onRename?: (name: string) => void;
   children?: ReactNode;
+};
+
+/** The input takes the title's own type so nothing moves when it opens. */
+const NAME_INPUT_STYLE: CSSProperties = {
+  flex: 1,
+  minWidth: 0,
+  margin: 0,
+  padding: "0 14px 0 0",
+  border: 0,
+  borderRadius: 0,
+  outline: "none",
+  background: "transparent",
+  color: "inherit",
+  font: "inherit",
+  lineHeight: "inherit",
+  letterSpacing: "inherit",
 };
 
 /**
@@ -42,17 +61,98 @@ type Props = {
  * makes its value cell a button — same type, a hover fill, a light radius.
  * The page supplies every fact; this component does not invent a stat.
  */
-export function PageHero({ name, facts, children }: Props) {
+export function PageHero({ name, facts, onRename, children }: Props) {
   const buttonRefs = useRef(new Map<string, HTMLButtonElement>());
   const anchorRef = useRef<HTMLButtonElement | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const openFact = facts.find((fact) => fact.id === openId && fact.edit?.mode === "menu");
   anchorRef.current = openFact ? (buttonRefs.current.get(openFact.id) ?? null) : null;
 
+  const [renaming, setRenaming] = useState(false);
+  const [draft, setDraft] = useState(name);
+  const [invalid, setInvalid] = useState(false);
+  // Enter and Escape unmount the input, which fires a blur: ignore that one.
+  const finished = useRef(false);
+
+  function startRename() {
+    finished.current = false;
+    setInvalid(false);
+    setDraft(name);
+    setRenaming(true);
+  }
+  function cancelRename() {
+    finished.current = true;
+    setRenaming(false);
+    setInvalid(false);
+  }
+  /** Returns whether the editor closed. An empty name keeps it open on Enter. */
+  function commitRename(fromBlur: boolean) {
+    if (finished.current) return;
+    const trimmed = draft.trim();
+    if (!trimmed) {
+      if (fromBlur) cancelRename();
+      else setInvalid(true);
+      return;
+    }
+    finished.current = true;
+    setRenaming(false);
+    setInvalid(false);
+    if (trimmed !== name) onRename?.(trimmed);
+  }
+
   return (
     <header className="ghero">
       <h1>
-        <span className="fade">{name}</span>
+        {onRename && renaming ? (
+          <input
+            style={{
+              ...NAME_INPUT_STYLE,
+              boxShadow: invalid ? "0 1px 0 var(--danger)" : "0 1px 0 var(--sel-line)",
+            }}
+            autoFocus
+            maxLength={100}
+            value={draft}
+            aria-label="Nom de l’instance"
+            aria-invalid={invalid}
+            title={invalid ? "Le nom ne peut pas être vide." : undefined}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              setInvalid(false);
+            }}
+            onFocus={(e) => e.currentTarget.select()}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitRename(false);
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                cancelRename();
+              }
+            }}
+            onBlur={() => commitRename(true)}
+          />
+        ) : onRename ? (
+          <span
+            className="fade"
+            role="button"
+            tabIndex={0}
+            title="Renommer l’instance"
+            style={{ cursor: "text" }}
+            onClick={startRename}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === "F2") {
+                e.preventDefault();
+                startRename();
+              }
+            }}
+          >
+            {name}
+          </span>
+        ) : (
+          <span className="fade">{name}</span>
+        )}
       </h1>
       {facts.length > 0 ? (
         <dl className="game-facts">

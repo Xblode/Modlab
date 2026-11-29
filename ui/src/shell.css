@@ -1319,6 +1319,9 @@
     height:100%;
   }
   :root[data-theme="light"] .utility-col{ border-left-color:transparent; }
+  /* Retracted: hidden, not unmounted — tabs, Console and Web pages keep their state. */
+  .utility-col.is-retracted,
+  .col-resize-utility[hidden]{ display:none; }
   .utility-split{
     flex:none;
     width:100%;

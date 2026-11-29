@@ -204,7 +204,7 @@ mod tests {
 
         let facts = loadout_facts(&core, lo.id).unwrap();
 
-        assert_eq!(facts.loadout_name, "Test");
+        assert_eq!(facts.loadout_name, "main");
         assert_eq!(facts.game_id, "skyrimse");
         assert_eq!(facts.total(), 3);
         assert_eq!(facts.enabled_count(), 2);

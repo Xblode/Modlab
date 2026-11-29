@@ -825,7 +825,7 @@ mod tests {
         let (created, imported) = import_instance(&core, dir.path(), "Survie Fabric").unwrap();
 
         assert_eq!(imported, 2);
-        assert_eq!(created.name, "Survie Fabric");
+        assert_eq!(created.instance_name, "Survie Fabric");
         let rows = loadout::entries(&core, created.id).unwrap();
         let sodium = rows.iter().find(|r| r.name == "Sodium").unwrap();
         assert_eq!(
@@ -1127,6 +1127,158 @@ mod tests {
         assert!(
             !data.path().join("trash").exists(),
             "virtual loader has no jar to trash"
+        );
+    }
+
+    /// An archived row whose download is a real jar in `downloads`, filed
+    /// into `loadout_id` (what a finished download looks like before any
+    /// install). Returns the mod id and the archive path.
+    fn archived_jar_row(core: &Core, loadout_id: i64, downloads: &Path) -> (i64, PathBuf) {
+        let archive = fabric_jar(downloads, "sodium.jar", "sodium", "Sodium", "0.5.8");
+        let size = i64::try_from(fs::metadata(&archive).unwrap().len()).unwrap();
+        let download = modlab_core::download::capture_unmerged_with_origin(
+            core,
+            "https://example.test/sodium.jar",
+            "sodium.jar",
+            &archive,
+            Some(size),
+            None,
+        )
+        .unwrap()
+        .id();
+        let mod_id =
+            modlab_core::download::attach_to_loadout(core, download, loadout_id, None).unwrap();
+        (mod_id, archive)
+    }
+
+    /// Characterization (C2-0): Activer/Désactiver on an ARCHIVED row whose
+    /// archive is a `.jar` renames the file in the downloads folder, because
+    /// `source_path` of an archived row is the archive itself. Current
+    /// behavior, to change in C2a/C2b: the archive must never be renamed, and
+    /// a row that is not installed should be refused.
+    #[test]
+    fn set_mod_enabled_on_an_archived_jar_row_renames_the_download_archive() {
+        let core = Core::open_in_memory().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let lo = loadout::create(&core, "minecraft", "Survie").unwrap();
+        let (mod_id, archive) = archived_jar_row(&core, lo.id, downloads.path());
+        let before = loadout::entries(&core, lo.id).unwrap();
+        assert_eq!(before[0].status, loadout::STATUS_ARCHIVED);
+        assert_eq!(before[0].source_path, archive);
+        assert_eq!(before[0].archive_path.as_deref(), Some(archive.as_path()));
+
+        assert!(set_mod_enabled(&core, lo.id, mod_id, false).unwrap());
+
+        let disabled = downloads.path().join("sodium.jar.disabled");
+        assert!(disabled.is_file(), "the archive was renamed on disk");
+        assert!(!archive.exists(), "the original archive name is gone");
+        let after = loadout::entries(&core, lo.id).unwrap();
+        assert_eq!(after[0].status, loadout::STATUS_ARCHIVED, "still archived");
+        assert_eq!(
+            after[0].source_path, disabled,
+            "source_path follows the rename"
+        );
+        assert_eq!(
+            after[0].archive_path.as_deref(),
+            Some(archive.as_path()),
+            "archive_path is NOT updated: it now points at a file that is gone"
+        );
+        assert!(!after[0].archive_path.as_deref().unwrap().exists());
+    }
+
+    /// Characterization (C2-0): removing an ARCHIVED row whose `.jar` archive
+    /// is also used by a row of another instance sends the shared archive to
+    /// the trash. The other instance's row keeps pointing at the old path.
+    /// Current behavior, to change in C2a: the archive stays while another
+    /// line uses it.
+    #[test]
+    fn remove_mod_on_an_archived_row_trashes_an_archive_shared_with_another_instance() {
+        let data = tempfile::tempdir().unwrap();
+        let core = Core::open_in_memory().unwrap();
+        let downloads = data.path().join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let first = loadout::create(&core, "minecraft", "Un").unwrap();
+        let second = loadout::create(&core, "minecraft", "Deux").unwrap();
+        let (first_mod, archive) = archived_jar_row(&core, first.id, &downloads);
+        // The second instance gets its own line on the very same file, as a
+        // reused known archive does.
+        let download = modlab_core::download::capture_unmerged_with_origin(
+            &core,
+            "https://example.test/sodium-again.jar",
+            "sodium.jar",
+            &archive,
+            None,
+            None,
+        )
+        .unwrap()
+        .id();
+        let second_mod =
+            modlab_core::download::attach_to_loadout(&core, download, second.id, None).unwrap();
+        assert_ne!(first_mod, second_mod);
+
+        remove_mod(&core, data.path(), first.id, first_mod).unwrap();
+
+        assert!(loadout::entries(&core, first.id).unwrap().is_empty());
+        assert!(!archive.exists(), "the shared archive left downloads");
+        let trash = data.path().join("trash");
+        assert!(
+            fs::read_dir(&trash).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("sodium")),
+            "and went to the trash"
+        );
+        let other = loadout::entries(&core, second.id).unwrap();
+        assert_eq!(other.len(), 1, "the other instance still lists its line");
+        assert_eq!(other[0].archive_path.as_deref(), Some(archive.as_path()));
+        assert!(
+            !other[0].archive_path.as_deref().unwrap().exists(),
+            "but its archive is gone: it points at nothing"
+        );
+    }
+
+    /// Characterization (C2-0): the jar is renamed first and the database
+    /// updated after. When the database step fails, the error comes back but
+    /// the file stays renamed and the row keeps the old name and flag.
+    /// Current behavior, to change in C2b: the rename is undone.
+    #[test]
+    fn a_database_failure_after_the_rename_leaves_the_jar_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("modlab.db");
+        let core = Core::open(&db_path).unwrap();
+        let mods = mods_dir(&dir.path().join("instance"));
+        fs::create_dir_all(&mods).unwrap();
+        let _ = fabric_jar(&mods, "sodium.jar", "sodium", "Sodium", "0.5.8");
+        let lo = loadout::create(&core, "minecraft", "Survie").unwrap();
+        assert_eq!(sync_mods_dir(&core, lo.id, &mods).unwrap(), 1);
+        let mod_id = loadout::entries(&core, lo.id).unwrap()[0].mod_id;
+        // From now on, no `source_path` can be rewritten.
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER boom BEFORE UPDATE OF source_path ON mod_ \
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+
+        let err = set_mod_enabled(&core, lo.id, mod_id, false).unwrap_err();
+
+        assert!(err.contains("boom"), "{err}");
+        assert!(
+            mods.join("sodium.jar.disabled").is_file(),
+            "the file stays renamed"
+        );
+        assert!(!mods.join("sodium.jar").exists());
+        let rows = loadout::entries(&core, lo.id).unwrap();
+        assert!(rows[0].enabled, "the flag was not flipped");
+        assert!(
+            rows[0]
+                .source_path
+                .to_string_lossy()
+                .ends_with("sodium.jar"),
+            "source_path still names the old file: {:?}",
+            rows[0].source_path
         );
     }
 }

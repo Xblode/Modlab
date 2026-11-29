@@ -192,7 +192,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::LoadoutCreate { name } => {
             let created = loadout::create(&core, SkyrimAdapter.id(), &name)?;
-            println!("Loadout créé : {} (id {})", created.name, created.id);
+            println!(
+                "Loadout créé : {} (id {})",
+                created.instance_name, created.id
+            );
         }
         Commands::Mo2Import {
             profile,
@@ -202,7 +205,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let (created, imported) = mo2::import_into(&core, &profile, &mods_dir, &loadout_name)?;
             println!(
                 "Loadout '{}' (id {}) créé avec {imported} mod(s) importé(s) depuis {}",
-                created.name,
+                created.instance_name,
                 created.id,
                 mods_dir.display()
             );
@@ -233,7 +236,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 mc_instance::import_instance(&core, &instance_root, &loadout_name)?;
             println!(
                 "Loadout '{}' (id {}) créé avec {imported} mod(s) importé(s) depuis {}",
-                created.name,
+                created.instance_name,
                 created.id,
                 mc_instance::mods_dir(&instance_root).display()
             );

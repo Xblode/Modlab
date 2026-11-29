@@ -51,7 +51,7 @@ pub struct Mo2ImportResultDto {
     pub imported: usize,
 }
 
-/// Create an independent instance (initial branch `principale`). Not a
+/// Create an independent instance (base branch `main`). Not a
 /// branch of whatever instance is on screen.
 #[tauri::command]
 pub(crate) fn create_loadout(

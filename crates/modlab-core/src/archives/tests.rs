@@ -356,7 +356,12 @@ fn an_old_database_gets_one_archive_per_distinct_path_and_loses_nothing() {
     assert_eq!(world.disk(), disk_before);
 
     // The journal says what happened, once.
-    let events = core.select_events(&["transaction.committed"], 10).unwrap();
+    let events: Vec<_> = core
+        .select_events(&["transaction.committed"], 10)
+        .unwrap()
+        .into_iter()
+        .filter(|e| !e.3.contains("base_branch_renamed"))
+        .collect();
     assert_eq!(events.len(), 1);
     assert!(events[0].3.contains("archives.migrated"));
     assert!(events[0].3.contains("5 archives"));
@@ -798,7 +803,10 @@ fn a_safety_copy_already_there_is_kept_and_said_so() {
     );
     assert!(!world.tmp_backup_path().exists());
     assert_eq!(archive_rows(&core).len(), 5, "the migration still ran");
-    let journal = event_payloads(&core, "transaction.committed");
+    let journal: Vec<_> = event_payloads(&core, "transaction.committed")
+        .into_iter()
+        .filter(|p| !p.contains("base_branch_renamed"))
+        .collect();
     assert_eq!(journal.len(), 1);
     assert!(journal[0].contains("copie de sauvegarde déjà présente, conservée"));
     assert!(journal[0].contains("modlab.db.before-archives.bak"));

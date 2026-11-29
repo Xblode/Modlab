@@ -20,10 +20,10 @@ pub struct Loadout {
     pub instance_name: String,
 }
 
-/// Name of the first branch when the UI creates an instance. French, because
-/// it is a label the human reads. Existing loadouts migrated in place keep
-/// their own name instead of being renamed to this.
-pub const INITIAL_BRANCH_NAME: &str = "principale";
+/// Name of the base branch of every new instance (UI, CLI, imports, tests):
+/// the one place this name is written. `rename_base_branches` brings older
+/// base branches that carry their instance's name to it, once.
+pub const BASE_BRANCH_NAME: &str = "main";
 
 /// A loadout as listed for UI/CLI clients — includes the game id so a
 /// client can group without knowing how the row was stored.
@@ -120,27 +120,28 @@ fn loadout_from(id: i64, name: &str, instance_id: i64, instance_name: &str) -> L
     }
 }
 
-/// Create an independent instance whose initial branch keeps `name`.
+/// Create an independent instance named `name`, with its base branch
+/// [`BASE_BRANCH_NAME`].
 ///
 /// CLI, MO2 import, Minecraft import and tests call this. Each call is its
 /// own instance, so two calls for the same game never share branches or
-/// snapshot history. The UI's "Créer une instance" uses `create_instance`
-/// instead, which names the first branch [`INITIAL_BRANCH_NAME`].
+/// snapshot history. The UI's "Créer une instance" uses `create_instance`,
+/// which also validates the name and refuses a duplicate.
 pub fn create(core: &Core, game_id: &str, name: &str) -> Result<Loadout> {
     let instance_id = core.insert_instance(game_id, name)?;
-    let id = core.insert_loadout(game_id, name, instance_id)?;
+    let id = core.insert_loadout(game_id, BASE_BRANCH_NAME, instance_id)?;
 
     let mut tx = Transaction::new(core, "loadout.create");
     tx.step(format!(
-        "created empty loadout '{name}' (id {id}) for game '{game_id}'"
+        "created empty loadout '{BASE_BRANCH_NAME}' (id {id}) of instance '{name}' for game '{game_id}'"
     ));
     tx.commit()?;
 
-    Ok(loadout_from(id, name, instance_id, name))
+    Ok(loadout_from(id, BASE_BRANCH_NAME, instance_id, name))
 }
 
-/// Create an independent instance named `name`, with an empty initial branch
-/// called [`INITIAL_BRANCH_NAME`]. Does not attach that branch to any
+/// Create an independent instance named `name`, with an empty base branch
+/// called [`BASE_BRANCH_NAME`]. Does not attach that branch to any
 /// instance that already exists.
 pub fn create_instance(core: &Core, game_id: &str, name: &str) -> Result<Loadout> {
     let instance_name = validate_name(name)?;
@@ -150,17 +151,17 @@ pub fn create_instance(core: &Core, game_id: &str, name: &str) -> Result<Loadout
         ));
     }
     let instance_id = core.insert_instance(game_id, &instance_name)?;
-    let id = core.insert_loadout(game_id, INITIAL_BRANCH_NAME, instance_id)?;
+    let id = core.insert_loadout(game_id, BASE_BRANCH_NAME, instance_id)?;
 
     let mut tx = Transaction::new(core, "loadout.create");
     tx.step(format!(
-        "created instance '{instance_name}' with branch '{INITIAL_BRANCH_NAME}' (id {id}) for game '{game_id}'"
+        "created instance '{instance_name}' with branch '{BASE_BRANCH_NAME}' (id {id}) for game '{game_id}'"
     ));
     tx.commit()?;
 
     Ok(loadout_from(
         id,
-        INITIAL_BRANCH_NAME,
+        BASE_BRANCH_NAME,
         instance_id,
         &instance_name,
     ))
@@ -238,6 +239,72 @@ pub fn rename_instance_of_loadout(core: &Core, loadout_id: i64, name: &str) -> R
     ));
     tx.commit()?;
     Ok(())
+}
+
+/// Former name of the base branch made by `create_instance`; migrated too.
+const LEGACY_BASE_BRANCH_NAME: &str = "principale";
+
+/// One-time, additive migration run at every start: the base branch of an
+/// instance (its lowest-id live branch) whose name is the instance's
+/// name or "principale" (trimmed, case-insensitive) becomes [`BASE_BRANCH_NAME`]. Other names
+/// stay. If the instance already has a branch of that name, nothing is
+/// renamed and the skip is journaled (once). Each rename is journaled. A
+/// second run finds nothing to do. Returns the number of branches renamed.
+pub(crate) fn rename_base_branches(core: &Core) -> Result<usize> {
+    let mut stmt = core.db.prepare(
+        "SELECT l.id, l.name, i.id, i.name FROM loadout l          JOIN instance i ON i.id = l.instance_id          WHERE l.deleted_at IS NULL            AND l.id = (SELECT MIN(l2.id) FROM loadout l2                        WHERE l2.instance_id = i.id AND l2.deleted_at IS NULL)          ORDER BY l.id",
+    )?;
+    let bases = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    let wanted = BASE_BRANCH_NAME.to_lowercase();
+    let mut renamed = 0;
+    for (id, branch_name, instance_id, instance_name) in bases {
+        let branch_key = branch_name.trim().to_lowercase();
+        let legacy = branch_key == LEGACY_BASE_BRANCH_NAME
+            || branch_key == instance_name.trim().to_lowercase();
+        if branch_name == BASE_BRANCH_NAME || !legacy {
+            continue;
+        }
+        let clash: bool = core.db.query_row(
+            "SELECT COUNT(*) > 0 FROM loadout WHERE instance_id = ?1 AND id <> ?2              AND deleted_at IS NULL AND lower(trim(name)) = ?3",
+            (instance_id, id, &wanted),
+            |row| row.get(0),
+        )?;
+        if clash {
+            let step = format!(
+                "base branch {id} of instance {instance_id} keeps '{branch_name}': the instance already has a branch '{BASE_BRANCH_NAME}'"
+            );
+            let already: bool = core.db.query_row(
+                "SELECT COUNT(*) > 0 FROM event WHERE kind = 'transaction.committed'                  AND instr(payload, 'loadout.base_branch_skipped') > 0 AND instr(payload, ?1) > 0",
+                (&step,),
+                |row| row.get(0),
+            )?;
+            if !already {
+                let mut tx = Transaction::new(core, "loadout.base_branch_skipped");
+                tx.step(step);
+                tx.commit()?;
+            }
+            continue;
+        }
+        core.set_loadout_name(id, BASE_BRANCH_NAME)?;
+        let mut tx = Transaction::new(core, "loadout.base_branch_renamed");
+        tx.step(format!(
+            "base branch {id} of instance {instance_id} renamed from '{branch_name}' to '{BASE_BRANCH_NAME}'"
+        ));
+        tx.commit()?;
+        renamed += 1;
+    }
+    Ok(renamed)
 }
 
 /// The three channels a loadout can be on. Not a `GameAdapter` concern — a
@@ -678,7 +745,8 @@ mod tests {
 
         let loadout = create(&core, "skyrimse", "Main 2026").unwrap();
 
-        assert_eq!(loadout.name, "Main 2026");
+        assert_eq!(loadout.name, "main");
+        assert_eq!(loadout.instance_name, "Main 2026");
         assert!(loadout.id > 0);
         assert_eq!(core.event_count().unwrap(), before + 1);
     }
@@ -819,7 +887,7 @@ mod tests {
 
         let listed = list(&core).unwrap();
         assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].name, "Main 2026");
+        assert_eq!(listed[0].instance_name, "Main 2026");
         assert_eq!(listed[1].game_id, "minecraft");
 
         assert!(set_enabled(&core, a.id, listed_mod_id(&core, a.id), false).unwrap());
@@ -859,7 +927,7 @@ mod tests {
         let lo = create(&core, "skyrimse", "Main 2026").unwrap();
         let err = rename(&core, lo.id, "   ").unwrap_err();
         assert!(err.to_string().contains("vide"));
-        assert_eq!(list(&core).unwrap()[0].name, "Main 2026", "untouched");
+        assert_eq!(list(&core).unwrap()[0].name, "main", "untouched");
     }
 
     #[test]
@@ -897,7 +965,7 @@ mod tests {
 
         let remaining = list(&core).unwrap();
         assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].name, "Labo météo");
+        assert_eq!(remaining[0].instance_name, "Labo météo");
     }
 
     #[test]
@@ -956,7 +1024,7 @@ mod tests {
 
         let restored = list(&core).unwrap();
         assert_eq!(restored.len(), 1);
-        assert_eq!(restored[0].name, "Main 2026");
+        assert_eq!(restored[0].instance_name, "Main 2026");
         assert_eq!(
             core.loadout_entry_count(lo.id).unwrap(),
             1,
@@ -1103,12 +1171,12 @@ mod tests {
     }
 
     #[test]
-    fn create_instance_is_independent_and_starts_on_principale() {
+    fn create_instance_is_independent_and_starts_on_main() {
         let core = Core::open_in_memory().unwrap();
         let first = create(&core, "skyrimse", "Déjà là").unwrap();
         let created = create_instance(&core, "skyrimse", "Labo météo").unwrap();
 
-        assert_eq!(created.name, INITIAL_BRANCH_NAME);
+        assert_eq!(created.name, BASE_BRANCH_NAME);
         assert_eq!(created.instance_name, "Labo météo");
         assert_ne!(created.instance_id, first.instance_id);
 
@@ -1118,7 +1186,7 @@ mod tests {
             .filter(|b| b.instance_id == created.instance_id)
             .collect();
         assert_eq!(own.len(), 1);
-        assert_eq!(own[0].name, "principale");
+        assert_eq!(own[0].name, "main");
     }
 
     #[test]
@@ -1214,7 +1282,129 @@ mod tests {
     fn refuses_a_second_branch_with_the_same_name() {
         let core = Core::open_in_memory().unwrap();
         let origin = create(&core, "skyrimse", "Main").unwrap();
-        let err = create_branch(&core, origin.id, "Main").unwrap_err();
+        let err = create_branch(&core, origin.id, "main").unwrap_err();
         assert!(err.to_string().contains("déjà ce nom"));
+    }
+
+    #[test]
+    fn create_names_the_base_branch_main() {
+        let core = Core::open_in_memory().unwrap();
+        let created = create(&core, "skyrimse", "Ma partie").unwrap();
+        assert_eq!(created.name, "main");
+        assert_eq!(created.instance_name, "Ma partie");
+        assert_eq!(list(&core).unwrap()[0].name, "main");
+    }
+
+    /// Seed an instance with a base branch named `branch` (the way an older
+    /// database holds it), bypassing `create`.
+    fn seed(core: &Core, instance: &str, branch: &str) -> (i64, i64) {
+        let instance_id = core.insert_instance("skyrimse", instance).unwrap();
+        let id = core
+            .insert_loadout("skyrimse", branch, instance_id)
+            .unwrap();
+        (instance_id, id)
+    }
+
+    fn branch_name(core: &Core, id: i64) -> String {
+        list(core)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == id)
+            .unwrap()
+            .name
+    }
+
+    fn journal_count(core: &Core, kind: &str) -> i64 {
+        core.db
+            .query_row(
+                "SELECT COUNT(*) FROM event WHERE instr(payload, ?1) > 0",
+                (kind,),
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn base_branch_named_like_its_instance_becomes_main_once() {
+        let core = Core::open_in_memory().unwrap();
+        let (_, same) = seed(&core, "Main 2026", " main 2026 ");
+        let (_, upper) = seed(&core, "Labo", "LABO");
+        let (_, other) = seed(&core, "Bench", "Autre");
+        let (_, already) = seed(&core, "Déjà", "main");
+        let (_, legacy) = seed(&core, "Survie", " Principale ");
+
+        assert_eq!(rename_base_branches(&core).unwrap(), 3);
+        assert_eq!(branch_name(&core, legacy), "main");
+        assert_eq!(branch_name(&core, same), "main");
+        assert_eq!(branch_name(&core, upper), "main");
+        assert_eq!(branch_name(&core, other), "Autre");
+        assert_eq!(branch_name(&core, already), "main");
+        assert_eq!(journal_count(&core, "loadout.base_branch_renamed"), 3);
+
+        // Run again: nothing changes, nothing is journaled.
+        let events = journal_count(&core, "loadout");
+        assert_eq!(rename_base_branches(&core).unwrap(), 0);
+        assert_eq!(journal_count(&core, "loadout"), events);
+    }
+
+    #[test]
+    fn principale_is_renamed_only_on_the_base_and_not_over_an_existing_main() {
+        let core = Core::open_in_memory().unwrap();
+        let (a, base) = seed(&core, "A", "principale");
+        let later = core.insert_loadout("skyrimse", "principale", a).unwrap();
+        let (b, kept) = seed(&core, "B", "principale");
+        let main_b = core.insert_loadout("skyrimse", "main", b).unwrap();
+
+        assert_eq!(rename_base_branches(&core).unwrap(), 1);
+        assert_eq!(branch_name(&core, base), "main");
+        assert_eq!(branch_name(&core, later), "principale");
+        assert_eq!(branch_name(&core, kept), "principale");
+        assert_eq!(branch_name(&core, main_b), "main");
+        assert_eq!(journal_count(&core, "loadout.base_branch_skipped"), 1);
+
+        assert_eq!(rename_base_branches(&core).unwrap(), 0);
+        assert_eq!(journal_count(&core, "loadout.base_branch_skipped"), 1);
+    }
+
+    #[test]
+    fn only_the_base_branch_is_renamed() {
+        let core = Core::open_in_memory().unwrap();
+        let (instance_id, base) = seed(&core, "Solo", "Solo");
+        let later = core
+            .insert_loadout("skyrimse", "Solo", instance_id)
+            .unwrap();
+        // Same name on a later branch: not the base, untouched.
+        assert_eq!(rename_base_branches(&core).unwrap(), 1);
+        assert_eq!(branch_name(&core, base), "main");
+        assert_eq!(branch_name(&core, later), "Solo");
+    }
+
+    #[test]
+    fn base_branch_is_kept_and_journaled_when_main_already_exists() {
+        let core = Core::open_in_memory().unwrap();
+        let (instance_id, base) = seed(&core, "Solo", "Solo");
+        let other = core
+            .insert_loadout("skyrimse", "Main", instance_id)
+            .unwrap();
+
+        assert_eq!(rename_base_branches(&core).unwrap(), 0);
+        assert_eq!(branch_name(&core, base), "Solo");
+        assert_eq!(branch_name(&core, other), "Main");
+        assert_eq!(journal_count(&core, "loadout.base_branch_skipped"), 1);
+
+        // Relaunched: still no change, and the skip is not journaled again.
+        assert_eq!(rename_base_branches(&core).unwrap(), 0);
+        assert_eq!(journal_count(&core, "loadout.base_branch_skipped"), 1);
+    }
+
+    #[test]
+    fn renaming_the_instance_keeps_the_branch_name() {
+        let core = Core::open_in_memory().unwrap();
+        let created = create(&core, "skyrimse", "Avant").unwrap();
+        rename_instance_of_loadout(&core, created.id, "Après").unwrap();
+        let row = list(&core).unwrap().remove(0);
+        assert_eq!(row.instance_name, "Après");
+        assert_eq!(row.name, "main");
+        assert!(rename_instance_of_loadout(&core, created.id, "   ").is_err());
     }
 }

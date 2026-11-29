@@ -152,11 +152,12 @@ function labelForTab(id: RightTab, webPages: readonly WebPageTab[]): string {
  * The right column: one strip of open tabs (Info, Chat, Console, Web pages,
  * Recherche). Web pages sit in the same strip as Chat — there is no nested
  * tab bar inside the browser. The column is closed when the strip is empty.
- * The header cross closes every tab at once; closing the last tab does the
- * same. Browser stays mounted while any Web page tab is open.
+ * The header button only retracts the column (tabs are kept); a tab's own
+ * cross closes that tab. Browser stays mounted while any Web page tab is open.
  */
 export function RightPanel({
   className = "utility-col",
+  open: shown = true,
   tabs,
   active,
   onFocus,
@@ -189,11 +190,13 @@ export function RightPanel({
 }: {
   /** Must include `utility-col` so the shell resizes this column. */
   className?: string;
+  /** `false` retracts the column (hidden, still mounted): tabs and their state are kept. */
+  open?: boolean;
   tabs: readonly RightTab[];
   active: RightTab | null;
   onFocus: (tab: RightTab) => void;
   onCloseTab: (tab: RightTab) => void;
-  /** Empties the strip. The caller hides the column; width stays remembered. */
+  /** Retracts the column without closing any tab; width stays remembered. */
   onClosePane: () => void;
   mod: ModRow | null;
   conflicts: ModConflicts | undefined;
@@ -246,7 +249,7 @@ export function RightPanel({
   return (
     <SideDrawer
       layout="column"
-      className={className}
+      className={shown ? className : `${className} is-retracted`}
       label="Panneau"
       header={
         <>

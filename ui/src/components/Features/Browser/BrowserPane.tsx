@@ -94,6 +94,8 @@ export function BrowserPane({
   visible,
   favoriteSiteIds,
   onFavoriteChange,
+  onOpenConsole,
+  onOpenChat,
 }: {
   /** Active Web page id (drawer tab `web:<pageId>`). */
   pageId: string;
@@ -111,6 +113,9 @@ export function BrowserPane({
   favoriteSiteIds?: readonly string[];
   /** Called after starring a URL so the shell can refresh favourite lists. */
   onFavoriteChange?: () => void;
+  /** New-tab page shortcuts to the single Console / Chat tabs. */
+  onOpenConsole?: () => void;
+  onOpenChat?: () => void;
 }) {
   const holeRef = useRef<HTMLDivElement>(null);
   const starRef = useRef<HTMLButtonElement>(null);
@@ -378,7 +383,13 @@ export function BrowserPane({
       ) : null}
 
       {onNewTab ? (
-        <BrowserNewTab homepage={homepage} favorites={favoriteSites} onNavigate={goTo} />
+        <BrowserNewTab
+          homepage={homepage}
+          favorites={favoriteSites}
+          onNavigate={goTo}
+          onOpenConsole={onOpenConsole}
+          onOpenChat={onOpenChat}
+        />
       ) : (
         <div className="browser-hole" ref={holeRef}>
           {embedded && failure ? (

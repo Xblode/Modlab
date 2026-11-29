@@ -56,6 +56,17 @@ Une ligne datée par idée, sous son sujet. Une idée n'est pas une décision. L
 - 2026-11-28 : Les mêmes mots pour tous les jeux : Installer, Activer/Désactiver, Désinstaller (retour à l'archive), Supprimer (le mod et son archive). Pour Minecraft, « Installer » met le fichier dans l'instance, sans extraction.
 - 2026-09-14 : Page mod façon README GitHub : image Nexus, description, changelog, mes notes, mes choix FOMOD. (P1)
 
+## Panneau de droite (aside)
+
+- 2026-11-29 : Fermer le panneau ne ferme plus ses onglets. L'icône Web ouvre un onglet seulement s'il n'y en a aucun, sinon elle rouvre le panneau ; « + » ouvre un nouvel onglet web. Console et Infos : un seul onglet chacun.
+- 2026-11-29 : Page d'accueil d'un nouvel onglet : recherche et favoris, plus des accès à la console et au chat.
+- 2026-11-29 : Éditeur de fichiers dans le panneau (comme Claude) : arbre du dossier de l'instance, ouvrir et modifier les fichiers. Bouton dossier dans la barre de titre, à côté de Web, Console et Chat. Proche de l'idée « éditeur clé/valeur des fichiers de config » (Réglages).
+
+## Branches et instance
+
+- 2026-11-29 : La branche de base s'appelle « main », pas le nom de l'instance.
+- 2026-11-29 : Le nom de l'instance, dans l'en-tête de la page Mods, se modifie en cliquant dessus (édition en place).
+
 ## Installation du logiciel
 
 - 2026-11-29 : Pas d'emplacement fixe (`F:\ModLab`) codé en dur pour les données : c'est l'utilisateur qui choisit où installer ModLab. → Décidé le 2026-11-29 (logiciel et données séparés, dossier de données choisi au premier lancement), au lot D.

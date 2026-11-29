@@ -20,3 +20,5 @@ md5 = "0.7"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Only to inject a database failure in a characterization test (a trigger).
+rusqlite = { version = "0.32", features = ["bundled"] }
