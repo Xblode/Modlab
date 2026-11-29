@@ -965,6 +965,25 @@ export async function onDownloadProgress(
   return unlisten;
 }
 
+/** Bytes unpacked or copied so far while a mod installs. Not stored. */
+export type InstallProgress = {
+  modId: number;
+  done: number;
+  total: number;
+};
+
+/** Returns an unsubscribe function; a no-op outside Tauri. */
+export async function onInstallProgress(
+  handler: (event: InstallProgress) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<InstallProgress>("install://progress", (e) =>
+    handler(e.payload),
+  );
+  return unlisten;
+}
+
 /** One soft-deleted loadout, as the trash screen lists it. */
 export type DeletedLoadout = {
   id: number;

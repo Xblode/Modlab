@@ -469,7 +469,8 @@ pub(crate) async fn inspect_archived_mod(
             let core = state.core.lock().map_err(|e| e.to_string())?;
             install_flow::begin_inspection(&core, registry(), mod_id)?
         };
-        let staged = inspection.stage(&state.data_root, mod_id)?;
+        let report = crate::install_progress::reporter(&app, mod_id);
+        let staged = inspection.stage(&state.data_root, mod_id, Some(&report))?;
         Ok(ArchivePlanDto {
             mod_id,
             name: staged.name,
@@ -500,7 +501,16 @@ pub(crate) async fn install_archived_mod(
     off_ui(move || {
         let state = app.state::<AppState>();
         let _busy = state.claim_mod(mod_id)?;
-        run_install(&state, mod_id, loadout_id, &content_root, &[], false)
+        let report = crate::install_progress::reporter(&app, mod_id);
+        run_install(
+            &state,
+            mod_id,
+            loadout_id,
+            &content_root,
+            &[],
+            false,
+            Some(&report),
+        )
     })
     .await
 }
@@ -522,6 +532,7 @@ fn run_install(
     content_root: &str,
     picked: &[String],
     guided: bool,
+    progress: Option<&modlab_core::progress::ProgressFn<'_>>,
 ) -> Result<Vec<ModRowDto>, String> {
     let job = {
         let core = state.core.lock().map_err(|e| e.to_string())?;
@@ -535,7 +546,7 @@ fn run_install(
             if guided { Some(&read_branch) } else { None },
         )?
     };
-    let prepared = job.prepare(&state.data_root, Path::new(content_root), picked)?;
+    let prepared = job.prepare(&state.data_root, Path::new(content_root), picked, progress)?;
     let rows = {
         let core = state.core.lock().map_err(|e| e.to_string())?;
         job.commit(&core, &state.data_root, prepared)?;
@@ -651,7 +662,16 @@ pub(crate) async fn install_fomod(
     off_ui(move || {
         let state = app.state::<AppState>();
         let _busy = state.claim_mod(mod_id)?;
-        run_install(&state, mod_id, loadout_id, &content_root, &picked, true)
+        let report = crate::install_progress::reporter(&app, mod_id);
+        run_install(
+            &state,
+            mod_id,
+            loadout_id,
+            &content_root,
+            &picked,
+            true,
+            Some(&report),
+        )
     })
     .await
 }

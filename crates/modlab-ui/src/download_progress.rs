@@ -155,6 +155,9 @@ fn emit_progress(app: &AppHandle, url: &str, received: u64, total: Option<u64>) 
         let id = download_id_for(&state, url);
         // Core state machine: queued → progress (idempotent).
         if let Some(download_id) = id {
+            if let Some(total) = total {
+                crate::downloads::note_expected_size(&state, download_id, total);
+            }
             if let Ok(core) = state.core.lock() {
                 let _ = modlab_core::download::note_progress(&core, download_id);
             }
@@ -384,6 +387,7 @@ mod tests {
             file_name: "mod.7z".into(),
             url: url.into(),
             path: PathBuf::from("mod.7z"),
+            expected_size: None,
         }
     }
 

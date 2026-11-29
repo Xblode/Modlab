@@ -1,5 +1,6 @@
 import type { GameCategory, ModConflicts, ModRow, ResolvedDependency } from "../../api";
 import type { DownloadBytes } from "../../downloadProgress";
+import type { LiveInstalls } from "../../installProgress";
 import type { BrowseSite } from "../../gameChrome";
 import { ModTable } from "../../components/Features/Mods/ModTable";
 import { Ico } from "../../Ico";
@@ -23,6 +24,7 @@ export default function ModsPage({
   onImportSource,
   onInstallArchived,
   installingIds,
+  installProgress,
   downloadProgress,
   catalog,
   otherLoadouts,
@@ -50,6 +52,7 @@ export default function ModsPage({
   onInstallArchived: (row: ModRow) => void;
   /** Mods whose install is in flight. Not a database status. */
   installingIds: ReadonlySet<number>;
+  installProgress: LiveInstalls;
   /** Live byte counts for rows still downloading, keyed by mod id. */
   downloadProgress?: ReadonlyMap<number, DownloadBytes>;
   catalog: GameCategory[];
@@ -125,6 +128,7 @@ export default function ModsPage({
       gameId={gameId}
       onInstallArchived={onInstallArchived}
       installingIds={installingIds}
+      installProgress={installProgress}
       downloadProgress={downloadProgress}
       catalog={catalog}
       otherLoadouts={otherLoadouts}

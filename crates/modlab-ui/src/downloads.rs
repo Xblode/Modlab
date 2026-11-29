@@ -114,6 +114,9 @@ pub struct InFlight {
     pub file_name: String,
     pub url: String,
     pub path: PathBuf,
+    /// Full size WebView2 announced (Content-Length), once known. A file
+    /// shorter than this is a transfer still running or cut short, never done.
+    pub expected_size: Option<u64>,
 }
 
 /// Pick the name the file gets on disk, avoiding collisions by suffixing
@@ -202,6 +205,7 @@ pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
                     file_name: final_name,
                     url: url.to_string(),
                     path,
+                    expected_size: None,
                 },
             );
             return;
@@ -248,6 +252,7 @@ pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
                     file_name: started.file_name.clone(),
                     url: url.to_string(),
                     path: destination.clone(),
+                    expected_size: None,
                 },
             );
             let _ = webview.app_handle().emit(
@@ -335,7 +340,9 @@ pub fn finalize_by_id(app: &AppHandle, download_id: i64, give_up: bool) -> Final
     let url = row.url;
     drop(core);
 
-    if !file_ready(&path) {
+    let expected = expected_size_by_id(&state, download_id);
+    if !file_ready(&path, expected) {
+        let partial = file_len(&path).is_some_and(|len| len > 0);
         if !give_up {
             // Keep in-flight so a late Tauri Finished / StateChanged can still match.
             eprintln!(
@@ -345,9 +352,14 @@ pub fn finalize_by_id(app: &AppHandle, download_id: i64, give_up: bool) -> Final
             return FinalizeOutcome::NotReady;
         }
         eprintln!(
-            "[dl] abandon #{download_id} : fichier introuvable ({})",
+            "[dl] abandon #{download_id} : fichier introuvable ou incomplet ({})",
             path.display()
         );
+        let message = if partial {
+            "Téléchargement interrompu : le fichier est incomplet."
+        } else {
+            "Téléchargement abandonné : le fichier n’est jamais arrivé."
+        };
         let _ = take_in_flight_by_id(&state, download_id);
         let abandoned =
             abandon_in_progress(&state, None, Some(path.as_path()), Some(file_name.as_str()));
@@ -356,7 +368,7 @@ pub fn finalize_by_id(app: &AppHandle, download_id: i64, give_up: bool) -> Final
             DownloadFailed {
                 file_name,
                 loadout_id: abandoned.or(loadout_id),
-                message: "Téléchargement abandonné : le fichier n’est jamais arrivé.".into(),
+                message: message.into(),
             },
         );
         return FinalizeOutcome::Abandoned;
@@ -371,11 +383,45 @@ pub fn finalize_by_id(app: &AppHandle, download_id: i64, give_up: bool) -> Final
     }
 }
 
-/// Non-empty file on disk — WebView2 may create a 0-byte stub before writing.
-fn file_ready(path: &Path) -> bool {
+fn file_len(path: &Path) -> Option<u64> {
     std::fs::metadata(path)
-        .map(|meta| meta.is_file() && meta.len() > 0)
-        .unwrap_or(false)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+}
+
+/// Non-empty file on disk — WebView2 may create a 0-byte stub before writing.
+/// When the full size is known, the file must have reached it: a partial
+/// file of a big transfer is not a finished download. Without a known size
+/// (no Content-Length) any non-empty file counts, as before.
+fn file_ready(path: &Path, expected: Option<u64>) -> bool {
+    match file_len(path) {
+        Some(len) if len > 0 => expected.is_none_or(|total| len >= total),
+        _ => false,
+    }
+}
+
+/// Remember the full size WebView2 reported for a transfer `begin` filed.
+pub fn note_expected_size(state: &AppState, download_id: i64, total: u64) {
+    if total == 0 {
+        return;
+    }
+    if let Ok(mut guard) = state.in_flight.lock() {
+        if let Some(item) = guard
+            .iter_mut()
+            .find(|item| item.download_id == download_id)
+        {
+            item.expected_size = Some(total);
+        }
+    }
+}
+
+fn expected_size_by_id(state: &AppState, download_id: i64) -> Option<u64> {
+    let guard = state.in_flight.lock().ok()?;
+    guard
+        .iter()
+        .find(|item| item.download_id == download_id)
+        .and_then(|item| item.expected_size)
 }
 
 fn finish(app: &AppHandle, url: &str, path: Option<PathBuf>, success: bool, mode: FinishMode) {
@@ -776,8 +822,22 @@ fn path_key(path: &Path) -> String {
 
 #[cfg(test)]
 mod matching_tests {
-    use super::{path_key, same_file, urls_match};
+    use super::{file_ready, path_key, same_file, urls_match};
     use std::path::Path;
+
+    #[test]
+    fn a_partial_file_is_not_ready_once_the_full_size_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.7z");
+        std::fs::write(&path, vec![0_u8; 600]).unwrap();
+
+        assert!(!file_ready(&path, Some(1000)), "600 of 1000 bytes");
+        assert!(file_ready(&path, Some(600)));
+        assert!(file_ready(&path, None), "no Content-Length: old behaviour");
+        std::fs::write(&path, b"").unwrap();
+        assert!(!file_ready(&path, None), "0-byte stub is never ready");
+        assert!(!file_ready(&dir.path().join("missing.7z"), None));
+    }
 
     #[test]
     fn same_file_ignores_slash_style_and_extended_prefix() {

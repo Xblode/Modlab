@@ -158,7 +158,7 @@ impl Core {
         Ok(found.flatten())
     }
 
-    fn select_linked_download_size(&self, mod_id: i64) -> Result<Option<i64>> {
+    pub(crate) fn select_linked_download_size(&self, mod_id: i64) -> Result<Option<i64>> {
         let found = self
             .db
             .query_row(

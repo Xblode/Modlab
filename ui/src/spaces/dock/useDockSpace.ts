@@ -37,8 +37,10 @@ const DL_REFRESH = { hydrateMetadata: false } as const;
 const AFTER_100_MS = [1_500, 4_000, 12_000, 30_000] as const;
 
 /**
- * From download start when Finished never comes and progress may lack a
- * Content-Length (Mouse Tweaks / Modrinth). Last attempt gives up.
+ * Silence watchdog: counted from the last received bytes (every progress
+ * event restarts it), so a big transfer that keeps flowing is never cut.
+ * Acts only after a long silence, when Finished never comes and progress may
+ * lack a Content-Length (Mouse Tweaks / Modrinth). Last attempt gives up.
  */
 const WATCHDOG_MS = [25_000, 55_000, 90_000] as const;
 
@@ -282,6 +284,13 @@ export function useDockSpace(params: UseDockSpaceParams) {
             total: e.total,
           }),
         );
+        // Bytes are arriving: push the silence watchdog back.
+        if (modByDownload.current.has(downloadId)) {
+          const pending = watchdogTimers.current.get(downloadId);
+          if (pending !== undefined) clearTimeout(pending);
+          watchdogTimers.current.delete(downloadId);
+          scheduleWatchdog(downloadId);
+        }
         if (e.total != null && e.total > 0 && e.received >= e.total) {
           scheduleFinalize(downloadId);
         }

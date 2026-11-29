@@ -25,7 +25,12 @@ import { compareModRows, nextModSort, type ModSort, type ModSortKey } from "../.
 import { modSortFor, rememberModSort } from "../../../uiMemory";
 import { ConflictBadge } from "./ConflictBadge";
 import { DependencyBadge } from "./DependencyBadge";
-import { formatDownloadProgress, type DownloadBytes } from "../../../downloadProgress";
+import {
+  formatDownloadProgress,
+  formatDownloadSizes,
+  type DownloadBytes,
+} from "../../../downloadProgress";
+import { formatInstallProgress, type LiveInstalls } from "../../../installProgress";
 import { formatBytes, formatExactBytes } from "../../../formatBytes";
 import { formatDateTime, formatMonthYear } from "../../../format";
 import { modSourceDisplay } from "../../../modSource";
@@ -198,6 +203,8 @@ type Props = {
   onInstallArchived: (row: ModRow) => void;
   /** Mods whose install is in flight. The button stays disabled. */
   installingIds: ReadonlySet<number>;
+  /** Unpack / copy progress for rows being installed, keyed by mod id. */
+  installProgress?: LiveInstalls;
   /** Live byte counts for rows in `downloading`, keyed by mod id. */
   downloadProgress?: ReadonlyMap<number, DownloadBytes>;
   /** This game's categories, from the adapter. */
@@ -238,6 +245,7 @@ export function ModTable({
   gameId,
   onInstallArchived,
   installingIds,
+  installProgress,
   downloadProgress,
   catalog,
   otherLoadouts,
@@ -618,6 +626,10 @@ export function ModTable({
           const downloadLabel = live
             ? `Téléchargement ${formatDownloadProgress(live)}`
             : "Téléchargement…";
+          // The figure shown next to the icon in the État badge.
+          const downloadPct = live ? formatDownloadProgress(live) : null;
+          const installPct = installing ? formatInstallProgress(installProgress?.get(m.modId)) : null;
+          const installLabel = installPct ? `Installation ${installPct}` : "Installation en cours";
           const problems = dependencyProblems(m, dependencies);
           const kind = modStateKind(m, installing, problems, conflicts?.get(m.modId));
           const game = gameVersionCell(m);
@@ -773,10 +785,11 @@ export function ModTable({
                 {kind === "installing" ? (
                   <Badge
                     tone="downloading"
-                    data-tip="Installation en cours"
-                    aria-label="Installation en cours"
+                    data-tip={installLabel}
+                    aria-label={installLabel}
                   >
                     <Ico name="box" />
+                    {installPct}
                   </Badge>
                 ) : kind === "downloading" ? (
                   <Badge
@@ -785,6 +798,7 @@ export function ModTable({
                     aria-label={live ? downloadLabel : "Le fichier n’est pas encore arrivé"}
                   >
                     <Ico name="download" />
+                    {downloadPct}
                   </Badge>
                 ) : kind === "archived" ? (
                   <Badge
@@ -831,7 +845,11 @@ export function ModTable({
               {showTailCols ? (
                 <>
                   <div className="sz num" title={sizeTitle(m.sizeBytes)}>
-                    {m.sizeBytes == null ? "—" : formatBytes(m.sizeBytes)}
+                    {live
+                      ? formatDownloadSizes(live)
+                      : m.sizeBytes == null
+                        ? "—"
+                        : formatBytes(m.sizeBytes)}
                   </div>
                   <div className="when num" title={downloadedTitle(m)}>
                     {downloadedMonth(m)}

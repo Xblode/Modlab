@@ -5,6 +5,7 @@ pub mod browser;
 mod commands;
 mod download_progress;
 pub mod downloads;
+mod install_progress;
 mod ipc_paths;
 #[cfg(test)]
 mod lot_b_tests;

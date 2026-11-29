@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use modlab_core::game_adapter::{ArchiveSource, PrepareInstall, PreparedMod, StagedMod};
 use modlab_core::install::InstallAdjustments;
+use modlab_core::progress::Tally;
 
 use crate::instance::{self, read_jar};
 
@@ -63,7 +64,9 @@ pub fn stage(
         modlab_core::files::move_to_trash(data_root, &staged_dir).map_err(|e| e.to_string())?;
     }
     fs::create_dir_all(&staged_dir).map_err(|e| e.to_string())?;
-    if let Err(err) = modlab_core::archive::extract(archive, &staged_dir) {
+    if let Err(err) =
+        modlab_core::archive::extract_with_progress(archive, &staged_dir, source.progress)
+    {
         let _ = modlab_core::files::move_to_trash(data_root, &staged_dir);
         return Err(err.to_string());
     }
@@ -149,9 +152,17 @@ fn place_many(
     if sources.is_empty() {
         return Err(REFUSAL.to_string());
     }
+    let total: u64 = sources
+        .iter()
+        .filter_map(|source| fs::metadata(source).ok())
+        .map(|meta| meta.len())
+        .sum();
+    let tally = Tally::new(total, job.progress);
     let mut placed = Vec::new();
     for source in sources {
-        match instance::place_file(job.data_root, source, dest_dir) {
+        match instance::place_file_with_progress(job.data_root, source, dest_dir, &mut |n| {
+            tally.add(n);
+        }) {
             Ok(dest) => placed.push(dest),
             Err(err) => {
                 trash_all(job.data_root, &placed);
@@ -159,6 +170,7 @@ fn place_many(
             }
         }
     }
+    tally.finish();
     let primary = placed[0].clone();
     match write_record(job.data_root, job.mod_id, &placed) {
         Ok(record) => placed.push(record),
@@ -393,6 +405,7 @@ mod tests {
                 &ArchiveSource {
                     name: "Sodium",
                     archive_path: &jar,
+                    progress: None,
                 },
             )
             .unwrap();
@@ -418,6 +431,7 @@ mod tests {
                 picked: &[],
                 game_version: None,
                 branch_file: &modlab_core::game_adapter::BranchFileState::missing,
+                progress: None,
             })
             .unwrap();
         let modlab_core::game_adapter::PreparedMod::Files {
@@ -482,6 +496,7 @@ mod tests {
                 &ArchiveSource {
                     name: "Pack",
                     archive_path: &zip_path,
+                    progress: None,
                 },
             )
             .unwrap();
@@ -501,6 +516,7 @@ mod tests {
                 picked: &[],
                 game_version: None,
                 branch_file: &modlab_core::game_adapter::BranchFileState::missing,
+                progress: None,
             })
             .unwrap();
         let modlab_core::game_adapter::PreparedMod::Files { placed, .. } = prepared else {
@@ -528,6 +544,7 @@ mod tests {
                 &ArchiveSource {
                     name: "Skyrim mod",
                     archive_path: &bad,
+                    progress: None,
                 },
             )
             .unwrap();
@@ -563,6 +580,7 @@ mod tests {
                 &ArchiveSource {
                     name: "Faithful",
                     archive_path: &pack,
+                    progress: None,
                 },
             )
             .unwrap();
@@ -582,6 +600,7 @@ mod tests {
                 picked: &[],
                 game_version: None,
                 branch_file: &modlab_core::game_adapter::BranchFileState::missing,
+                progress: None,
             })
             .unwrap();
         let modlab_core::game_adapter::PreparedMod::Files { primary, .. } = prepared else {
@@ -600,6 +619,7 @@ mod tests {
                 &ArchiveSource {
                     name: "Complementary",
                     archive_path: &shader,
+                    progress: None,
                 },
             )
             .unwrap();
@@ -619,6 +639,7 @@ mod tests {
                 picked: &[],
                 game_version: None,
                 branch_file: &modlab_core::game_adapter::BranchFileState::missing,
+                progress: None,
             })
             .unwrap();
         let modlab_core::game_adapter::PreparedMod::Files { primary, .. } = prepared else {

@@ -24,17 +24,29 @@ export function emptyLiveDownloads(): LiveDownloads {
 
 const NBSP = "\u00a0";
 
+/** `42 %` (whole percent, non-breaking space), or null when `total` is unknown or zero. */
+export function formatPercent(done: number, total: number | null): string | null {
+  if (total == null || !(total > 0)) return null;
+  const pct = Math.min(100, Math.max(0, Math.floor((done / total) * 100)));
+  return `${pct}${NBSP}%`;
+}
+
 /**
  * The figure that follows « Téléchargement » : `42 %`, or the received size
  * (`12,3 Mo`, `840 octets`, …) when the total is unknown.
  */
 export function formatDownloadProgress(progress: DownloadBytes): string {
+  return formatPercent(progress.received, progress.total) ?? formatBytes(progress.received);
+}
+
+/**
+ * Size column while a file arrives: `312,4 Mo / 1,0 Go`, each figure in its
+ * own unit. Only the received size when the total is unknown.
+ */
+export function formatDownloadSizes(progress: DownloadBytes): string {
   const { received, total } = progress;
-  if (total != null && total > 0) {
-    const pct = Math.min(100, Math.floor((received / total) * 100));
-    return `${pct}${NBSP}%`;
-  }
-  return formatBytes(received);
+  if (total == null || !(total > 0)) return formatBytes(received);
+  return `${formatBytes(received)} / ${formatBytes(total)}`;
 }
 
 function sameBytes(a: DownloadBytes | undefined, b: DownloadBytes): boolean {

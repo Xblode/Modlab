@@ -208,7 +208,7 @@ impl GameAdapter for SkyrimAdapter {
             name: source.name.to_string(),
             archive_path: source.archive_path.to_path_buf(),
         };
-        let staged = installer::stage_archived(data_root, mod_id, &pending)?;
+        let staged = installer::stage_archived(data_root, mod_id, &pending, source.progress)?;
         Ok(StagedMod {
             name: staged.name,
             shape: shape_id(&staged.shape).to_string(),
@@ -230,6 +230,7 @@ impl GameAdapter for SkyrimAdapter {
             job.content_root,
             job.dest,
             plan.keep_game_root,
+            job.progress,
         )?;
         Ok(PreparedMod::Directory {
             dest: job.dest.to_path_buf(),
@@ -254,6 +255,7 @@ impl GameAdapter for SkyrimAdapter {
             job.picked,
             job.dest,
             &env,
+            job.progress,
         )?;
         Ok(PreparedMod::Directory {
             dest: job.dest.to_path_buf(),
@@ -519,6 +521,7 @@ mod tests {
                 picked: &[],
                 game_version: None,
                 branch_file: &modlab_core::game_adapter::BranchFileState::missing,
+                progress: None,
             })
             .unwrap();
         let PreparedMod::Directory {

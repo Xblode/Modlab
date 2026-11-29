@@ -219,6 +219,33 @@ fn unique_in(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
     ))
 }
 
+/// Copy one file in chunks, telling `on_bytes` how many bytes each chunk
+/// carried. Same result as [`fs::copy`] (content and permissions), but a
+/// multi-gigabyte file shows movement instead of one jump at the end.
+pub fn copy_file_with_progress(
+    from: &Path,
+    to: &Path,
+    on_bytes: &mut dyn FnMut(u64),
+) -> std::io::Result<u64> {
+    use std::io::{Read, Write};
+    let mut reader = fs::File::open(from)?;
+    let mut writer = fs::File::create(to)?;
+    let mut buf = vec![0_u8; 256 * 1024];
+    let mut copied = 0_u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        copied += n as u64;
+        on_bytes(n as u64);
+    }
+    writer.flush()?;
+    fs::set_permissions(to, reader.metadata()?.permissions())?;
+    Ok(copied)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,5 +413,22 @@ mod tests {
             b"mesh"
         );
         assert_eq!(tree(&game), before);
+    }
+
+    #[test]
+    fn copy_file_with_progress_copies_and_reports_every_byte() {
+        let dir = scratch("copy-progress");
+        let from = dir.path().join("a.bin");
+        let to = dir.path().join("b.bin");
+        let data: Vec<u8> = (0..600_000_u32).map(|n| (n % 251) as u8).collect();
+        fs::write(&from, &data).unwrap();
+
+        let mut chunks = Vec::new();
+        let copied = copy_file_with_progress(&from, &to, &mut |n| chunks.push(n)).unwrap();
+
+        assert_eq!(copied, 600_000);
+        assert_eq!(fs::read(&to).unwrap(), data);
+        assert!(chunks.len() > 1, "a 600 kB file is several chunks");
+        assert_eq!(chunks.iter().sum::<u64>(), 600_000);
     }
 }

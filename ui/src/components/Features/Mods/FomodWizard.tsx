@@ -318,7 +318,7 @@ export function FomodWizard({
                     <GroupBlock
                       key={group.id}
                       group={group}
-                      cursor={hoverId ?? cursor}
+                      cursor={cursor}
                       rowRefs={rowRefs}
                       onChoose={choose}
                       onHover={setHoverId}
@@ -461,7 +461,6 @@ function OptionRow({
 }) {
   const className = [
     "fomod-plugin",
-    cursor ? "cursor" : "",
     locked ? "is-locked" : "",
     unusable ? "is-unusable" : "",
   ]

@@ -5,6 +5,7 @@ import {
   installArchivedMod,
   installFomod,
   moveMods,
+  onInstallProgress,
   reassignMod,
   renameMod,
   setModCategory,
@@ -19,6 +20,11 @@ import {
 import { useConflicts } from "../../hooks/useConflicts";
 import { useDependencies } from "../../hooks/useDependencies";
 import type { TabId } from "../../gameChrome";
+import {
+  applyInstallProgress,
+  dropInstallProgress,
+  type LiveInstalls,
+} from "../../installProgress";
 
 export type UseModsSpaceParams = {
   activeLoadout: LoadoutDto | undefined;
@@ -62,6 +68,28 @@ export function useModsSpace(params: UseModsSpaceParams) {
   const installingIdsRef = useRef(new Set<number>());
   const [installingIds, setInstallingIds] = useState<ReadonlySet<number>>(() => new Set());
 
+  // Latest unpack/copy sample per mod. Only a mod that is marked installing
+  // keeps one, so a late event never outlives its install.
+  const [installProgress, setInstallProgress] = useState<LiveInstalls>(() => new Map());
+
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let stopped = false;
+    void onInstallProgress((e) => {
+      if (!installingIdsRef.current.has(e.modId)) return;
+      setInstallProgress((live) =>
+        applyInstallProgress(live, e.modId, { done: e.done, total: e.total }),
+      );
+    }).then((unlisten) => {
+      if (stopped) unlisten();
+      else off = unlisten;
+    });
+    return () => {
+      stopped = true;
+      off?.();
+    };
+  }, []);
+
   useEffect(() => {
     setActiveCategory(null);
   }, [activeLoadout?.id]);
@@ -71,6 +99,7 @@ export function useModsSpace(params: UseModsSpaceParams) {
     if (on) ids.add(modId);
     else ids.delete(modId);
     setInstallingIds(new Set(ids));
+    if (!on) setInstallProgress((live) => dropInstallProgress(live, modId));
   }
 
   const { conflictByMod } = useConflicts(activeLoadout, entries);
@@ -147,6 +176,8 @@ export function useModsSpace(params: UseModsSpaceParams) {
     try {
       setToast(`Extraction de « ${row.name} »…`);
       const plan = await inspectArchivedMod(row.modId);
+      // Unpacking is over: the copy that follows is a step of its own.
+      setInstallProgress((live) => dropInstallProgress(live, row.modId));
       if (plan.refusal) {
         setToast(plan.refusal);
         return;
@@ -176,7 +207,13 @@ export function useModsSpace(params: UseModsSpaceParams) {
   async function finishFomodInstall(picked: string[]) {
     if (!fomodTarget || !activeLoadout) return;
     const target = fomodTarget;
-    const rows = await installFomod(target.modId, activeLoadout.id, target.contentRoot, picked);
+    let rows: ModRow[];
+    try {
+      rows = await installFomod(target.modId, activeLoadout.id, target.contentRoot, picked);
+    } finally {
+      // A refused copy must not leave its last percentage in the badge.
+      setInstallProgress((live) => dropInstallProgress(live, target.modId));
+    }
     setSnap((s) => (s ? { ...s, entries: rows } : s));
     setToast(`« ${target.name} » installé — active-le quand tu veux.`);
     markInstalling(target.modId, false);
@@ -298,6 +335,7 @@ export function useModsSpace(params: UseModsSpaceParams) {
     finishFomodInstall,
     markInstalling,
     installingIds,
+    installProgress,
     setCategoryFor,
     reassignModTo,
     renameModRow,

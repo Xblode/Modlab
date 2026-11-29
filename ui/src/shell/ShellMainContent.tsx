@@ -8,6 +8,7 @@ import type {
   ResolvedDependency,
 } from "../api";
 import type { DownloadBytes } from "../downloadProgress";
+import type { LiveInstalls } from "../installProgress";
 import type { BrowseSite, TabId } from "../gameChrome";
 import type { SideAct } from "../components/Features/Sidebar/Sidebar";
 import type { CommunityMenuId } from "../components/Features/Community/CommunityMenu";
@@ -58,6 +59,7 @@ export type ShellMainContentProps = {
   onImportSource: () => void;
   onInstallArchived: (row: ModRow) => void;
   installingIds: ReadonlySet<number>;
+  installProgress: LiveInstalls;
   downloadProgress: ReadonlyMap<number, DownloadBytes>;
   catalog: GameCategory[];
   otherLoadouts: LoadoutDto[];
@@ -89,6 +91,7 @@ function pageForTab(props: ShellMainContentProps): ReactNode {
     onImportSource,
     onInstallArchived,
     installingIds,
+    installProgress,
     downloadProgress,
     catalog,
     otherLoadouts,
@@ -122,6 +125,7 @@ function pageForTab(props: ShellMainContentProps): ReactNode {
           onImportSource={onImportSource}
           onInstallArchived={(row) => void onInstallArchived(row)}
           installingIds={installingIds}
+          installProgress={installProgress}
           downloadProgress={downloadProgress}
           catalog={catalog}
           otherLoadouts={otherLoadouts}

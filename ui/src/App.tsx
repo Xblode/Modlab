@@ -624,6 +624,7 @@ export default function App() {
         onImportSource={instance.startImport}
         onInstallArchived={mods.installArchived}
         installingIds={mods.installingIds}
+        installProgress={mods.installProgress}
         downloadProgress={downloadProgressByMod}
         catalog={session.catalog}
         otherLoadouts={session.otherLoadouts}

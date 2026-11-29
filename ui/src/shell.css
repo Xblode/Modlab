@@ -114,24 +114,26 @@
   .fomod-title{ display:flex; align-items:center; gap:12px; min-width:0; }
   .fomod-title img{ height:48px; width:auto; max-width:140px; max-height:96px; object-fit:contain; border-radius:var(--r-ctl); background:var(--c1); flex:none; }
   .fomod-step-label{ margin:0 0 10px; font-size:var(--fs-sm); color:var(--t2); }
-  .fomod-layout{ display:grid; grid-template-columns:minmax(0, 1.15fr) minmax(220px, 0.85fr); gap:16px; align-items:stretch; min-height:320px; }
-  .fomod-list{ max-height:min(520px, 62vh); overflow:auto; display:flex; flex-direction:column; gap:18px; padding-right:4px; }
+  /* Fixed height: hovering an option swaps image and text, which must never resize the dialog (it is centred, so a resize moves the rows under the pointer). */
+  .fomod-layout{ display:grid; grid-template-columns:minmax(0, 1.15fr) minmax(220px, 0.85fr); gap:16px; align-items:stretch; height:min(420px, 62vh); }
+  .fomod-list{ min-height:0; overflow:auto; display:flex; flex-direction:column; gap:18px; padding-right:4px; }
   .fomod-group-h{ font-size:var(--fs-md); font-weight:600; color:var(--t1); }
   .fomod-group-rule{ margin:2px 0 6px; font-size:var(--fs-xs); color:var(--t3); }
   .fomod-invalid{ margin:4px 0 0; color:var(--danger); font-size:var(--fs-sm); }
   .fomod-plugin{ display:flex; align-items:flex-start; gap:8px; padding:6px 8px; cursor:pointer; border-radius:var(--r-ctl); }
-  .fomod-plugin:hover, .fomod-plugin.cursor{ background:var(--c3); }
-  .fomod-plugin.cursor{ background:var(--sel); }
+  /* Highlight follows the real pointer, or the keyboard focus only (never the last clicked row). */
+  .fomod-plugin:hover{ background:var(--c3); }
+  .fomod-plugin:focus-visible{ background:var(--sel); }
   .fomod-plugin.is-locked{ cursor:default; }
   .fomod-plugin.is-unusable{ opacity:.55; }
   .fomod-plugin .radio, .fomod-plugin .chk{ margin-top:2px; }
   .fomod-plugin-body{ display:flex; flex-direction:column; gap:1px; min-width:0; flex:1; }
   .fomod-plugin-name{ display:flex; align-items:center; gap:8px; min-width:0; font-size:var(--fs-md); color:var(--t1); }
   .fomod-plugin-name .fade{ flex:1; }
-  .fomod-preview{ display:flex; flex-direction:column; gap:10px; min-width:0; max-height:min(520px, 62vh); padding:12px; border:1px solid var(--line); border-radius:var(--r); background:var(--c2); }
-  .fomod-preview img{ width:100%; height:auto; max-height:280px; object-fit:contain; border-radius:var(--r-ctl); background:var(--c1); }
-  .fomod-preview-empty{ display:grid; place-items:center; min-height:120px; border-radius:var(--r-ctl); background:var(--c1); color:var(--t3); font-size:var(--fs-sm); }
-  .fomod-preview-desc{ margin:0; overflow:auto; white-space:pre-wrap; color:var(--t2); font-size:var(--fs-md); line-height:1.45; }
+  .fomod-preview{ display:flex; flex-direction:column; gap:10px; min-width:0; min-height:0; padding:12px; border:1px solid var(--line); border-radius:var(--r); background:var(--c2); }
+  .fomod-preview img{ flex:none; width:100%; height:180px; object-fit:contain; border-radius:var(--r-ctl); background:var(--c1); }
+  .fomod-preview-empty{ flex:none; display:grid; place-items:center; height:180px; border-radius:var(--r-ctl); background:var(--c1); color:var(--t3); font-size:var(--fs-sm); }
+  .fomod-preview-desc{ flex:1; min-height:0; margin:0; overflow:auto; white-space:pre-wrap; color:var(--t2); font-size:var(--fs-md); line-height:1.45; }
   .fomod-summary{ display:flex; flex-direction:column; gap:14px; max-height:min(520px, 62vh); overflow:auto; }
   .fomod-summary h3{ margin:0; font-size:var(--fs-md); font-weight:600; }
   .fomod-summary-name{ margin-top:6px; font-size:var(--fs-xs); color:var(--t3); }
@@ -139,7 +141,9 @@
   .fomod-summary li{ font-size:var(--fs-md); }
   @media (max-width:720px){
     .fomod-layout{ grid-template-columns:1fr; }
-    .fomod-preview{ max-height:220px; }
+    .fomod-layout{ height:auto; }
+    .fomod-list{ max-height:40vh; }
+    .fomod-preview{ height:min(340px, 40vh); }
   }
 
   /* Embedded browser. `.browser-hole` is deliberately empty: a native
@@ -415,20 +419,20 @@
   .grid{ display:grid; grid-template-columns:20px 28px 44px minmax(210px,36%) 200px 92px 118px minmax(80px,1fr); min-width:820px; }
   .virt-grid{
     container-type: inline-size;
-    /* Pri. 64px so the label and its sort arrow fit. État 56px = icon-only (+ rare 2nd control). */
+    /* Pri. 64px so the label and its sort arrow fit. État 64px = icon-only (+ rare 2nd control). */
     --mod-col-cat: max-content;
     /* Default tracks: no Load. (Skyrim). Jeux narrowed vs former 160/88. */
-    --mod-cols: 20px 28px 64px minmax(220px,1fr) 56px var(--mod-col-cat) 84px 76px 108px 96px 90px;
-    --mod-cols-t1: 20px 28px 64px minmax(180px,1fr) 56px var(--mod-col-cat) 72px 72px 108px 96px 90px;
+    --mod-cols: 20px 28px 64px minmax(220px,1fr) 64px var(--mod-col-cat) 84px 76px 136px 96px 90px;
+    --mod-cols-t1: 20px 28px 64px minmax(180px,1fr) 64px var(--mod-col-cat) 72px 72px 136px 96px 90px;
     /* T2: only Mod takes leftover (1fr). Jeux stays fixed — never minmax(...,1fr). */
-    --mod-cols-t2: 20px 28px 64px minmax(140px,1fr) 56px var(--mod-col-cat) 72px 72px;
+    --mod-cols-t2: 20px 28px 64px minmax(140px,1fr) 64px var(--mod-col-cat) 72px 72px;
     min-width: 950px;
   }
   /* Minecraft: insert Load. after Jeux; keep it in T2 (narrow + useful). */
   .virt-grid[data-loader-col="1"]{
-    --mod-cols: 20px 28px 64px minmax(220px,1fr) 56px var(--mod-col-cat) 84px 76px 32px 108px 96px 90px;
-    --mod-cols-t1: 20px 28px 64px minmax(180px,1fr) 56px var(--mod-col-cat) 72px 72px 32px 108px 96px 90px;
-    --mod-cols-t2: 20px 28px 64px minmax(140px,1fr) 56px var(--mod-col-cat) 72px 72px 32px;
+    --mod-cols: 20px 28px 64px minmax(220px,1fr) 64px var(--mod-col-cat) 84px 76px 32px 136px 96px 90px;
+    --mod-cols-t1: 20px 28px 64px minmax(180px,1fr) 64px var(--mod-col-cat) 72px 72px 32px 136px 96px 90px;
+    --mod-cols-t2: 20px 28px 64px minmax(140px,1fr) 64px var(--mod-col-cat) 72px 72px 32px;
     min-width: 980px;
   }
   .virt-grid[data-width-tier="1"], .virt-grid[data-width-tier="2"]{ min-width:0; }
@@ -446,6 +450,8 @@
   .virt-grid .mod-cat-measure .cat-face-measure{ width:max-content; }
   /* État is always icon-only: label/count live in data-tip, never in the cell. */
   .virt-grid .flags{ padding:0 4px; justify-content:center; gap:2px; }
+  /* Icon + percentage badge (download / install): a little air between the two. */
+  .virt-grid .flags .badge:not(:has(> .ico:only-child)){ gap:6px; }
   /* Column width / row hover / Cat. label — calm, respects prefers-reduced-motion. */
   .virt-grid .gh,
   .virt-grid .row{

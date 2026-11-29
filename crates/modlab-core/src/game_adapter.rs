@@ -121,6 +121,9 @@ pub struct LocationQuery<'a> {
 pub struct ArchiveSource<'a> {
     pub name: &'a str,
     pub archive_path: &'a Path,
+    /// Told `(bytes unpacked, total bytes)` while the adapter unpacks. An
+    /// adapter that unpacks nothing never calls it.
+    pub progress: Option<&'a crate::progress::ProgressFn<'a>>,
 }
 
 /// An archive staged for install. `shape` is the adapter's own token
@@ -175,6 +178,9 @@ pub struct PrepareInstall<'a> {
     pub game_version: Option<&'a str>,
     /// Data-relative files already on the branch. A plain install never calls it.
     pub branch_file: &'a dyn Fn(&str) -> BranchFileState,
+    /// Told `(bytes copied, total bytes)` while the adapter copies. A move
+    /// within one volume is instant and reports nothing.
+    pub progress: Option<&'a crate::progress::ProgressFn<'a>>,
 }
 
 /// What `prepare_install` left on disk, ready for the transaction.

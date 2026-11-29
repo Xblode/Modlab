@@ -312,6 +312,16 @@ pub fn import_instance(
 /// into place. An existing file of the same name is refused. A failed copy
 /// moves the temporary file to the trash instead of deleting it.
 pub fn place_file(data_root: &Path, source: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    place_file_with_progress(data_root, source, dest_dir, &mut |_| {})
+}
+
+/// [`place_file`] telling `on_bytes` how many bytes each copied chunk carried.
+pub fn place_file_with_progress(
+    data_root: &Path,
+    source: &Path,
+    dest_dir: &Path,
+    on_bytes: &mut dyn FnMut(u64),
+) -> Result<PathBuf, String> {
     if !source.is_file() {
         return Err(format!("fichier introuvable : {}", source.display()));
     }
@@ -333,7 +343,8 @@ pub fn place_file(data_root: &Path, source: &Path, dest_dir: &Path) -> Result<Pa
     if staging.exists() {
         let _ = modlab_core::files::move_to_trash(data_root, &staging);
     }
-    fs::copy(source, &staging).map_err(|e| e.to_string())?;
+    modlab_core::files::copy_file_with_progress(source, &staging, on_bytes)
+        .map_err(|e| e.to_string())?;
     if let Err(err) = fs::rename(&staging, &dest) {
         let _ = modlab_core::files::move_to_trash(data_root, &staging);
         return Err(err.to_string());

@@ -15,6 +15,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use modlab_core::progress::{ProgressFn, Tally};
+
 /// What an extracted archive's real content looks like, and where it
 /// actually starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +113,18 @@ pub fn detect_shape(extracted_root: &Path) -> io::Result<DetectedArchive> {
 /// `content_root` is re-classified here (it is already a recognized root, so
 /// no descent happens) to keep callers from having to carry the shape around.
 pub fn place_content(content_root: &Path, dest: &Path, keep_game_root: bool) -> io::Result<()> {
+    place_content_with_progress(content_root, dest, keep_game_root, None)
+}
+
+/// [`place_content`] that tells `progress` `(bytes copied, total)` when the
+/// tree has to be copied (a staging area on another volume). The usual case
+/// is a rename: instant, so nothing is reported.
+pub fn place_content_with_progress(
+    content_root: &Path,
+    dest: &Path,
+    keep_game_root: bool,
+    progress: Option<&ProgressFn<'_>>,
+) -> io::Result<()> {
     let detected = detect_shape(content_root)?;
     let unwrap_data = match &detected.shape {
         ArchiveShape::WrappedData { data_dir } if !keep_game_root => Some(data_dir.clone()),
@@ -126,7 +140,9 @@ pub fn place_content(content_root: &Path, dest: &Path, keep_game_root: bool) -> 
     // A rename inside the same data root is atomic and instant; the copy
     // fallback covers a staging area that landed on another volume.
     if fs::rename(&source, dest).is_err() {
-        copy_dir(&source, dest)?;
+        let tally = Tally::new(dir_size(&source)?, progress);
+        copy_tree(&source, dest, &tally)?;
+        tally.finish();
     }
     // Unwrapping `Data/` must not drop a plugin or archive that was sitting
     // beside that folder. Those files belong at the mod root (= Data/ once
@@ -163,6 +179,36 @@ fn copy_data_siblings(content_root: &Path, dest: &Path) -> io::Result<()> {
             continue;
         }
         fs::copy(content_root.join(&name), &to)?;
+    }
+    Ok(())
+}
+
+/// Total size of the files under `dir`, in bytes.
+fn dir_size(dir: &Path) -> io::Result<u64> {
+    let mut total = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        total += if entry.file_type()?.is_dir() {
+            dir_size(&entry.path())?
+        } else {
+            entry.metadata()?.len()
+        };
+    }
+    Ok(total)
+}
+
+fn copy_tree(from: &Path, to: &Path, tally: &Tally<'_>) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target, tally)?;
+        } else {
+            modlab_core::files::copy_file_with_progress(&entry.path(), &target, &mut |n| {
+                tally.add(n);
+            })?;
+        }
     }
     Ok(())
 }
@@ -272,22 +318,25 @@ pub fn stage_archive(
     mod_id: i64,
 ) -> Result<StagedArchive, String> {
     let pending = modlab_core::download::archived_mod(core, mod_id).map_err(|e| e.to_string())?;
-    stage_archived(data_root, mod_id, &pending)
+    stage_archived(data_root, mod_id, &pending, None)
 }
 
 /// Disk half of [`stage_archive`]. No database access: the caller looks the
-/// archive up, drops its lock, then extracts.
+/// archive up, drops its lock, then extracts. `progress` is told
+/// `(bytes unpacked, total)`.
 pub fn stage_archived(
     data_root: &Path,
     mod_id: i64,
     pending: &modlab_core::download::ArchivedMod,
+    progress: Option<&ProgressFn<'_>>,
 ) -> Result<StagedArchive, String> {
     let staged = data_root.join("staging").join(mod_id.to_string());
     if staged.exists() {
         modlab_core::files::move_to_trash(data_root, &staged).map_err(|e| e.to_string())?;
     }
     fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
-    modlab_core::archive::extract(&pending.archive_path, &staged).map_err(|e| e.to_string())?;
+    modlab_core::archive::extract_with_progress(&pending.archive_path, &staged, progress)
+        .map_err(|e| e.to_string())?;
     let detected =
         detect_shape(&staged).map_err(|e| format!("lecture de l'archive extraite : {e}"))?;
     Ok(StagedArchive {
@@ -340,9 +389,10 @@ pub fn prepare_archived_tree(
     content_root: &Path,
     dest: &Path,
     keep_game_root: bool,
+    progress: Option<&ProgressFn<'_>>,
 ) -> Result<modlab_core::files::DirSwap, String> {
     modlab_core::files::DirSwap::replace_with(data_root, dest, |staged| {
-        place_content(content_root, staged, keep_game_root)
+        place_content_with_progress(content_root, staged, keep_game_root, progress)
             .map_err(|e| modlab_core::CoreError::Message(e.to_string()))
     })
     .map_err(|e| e.to_string())
@@ -371,9 +421,17 @@ pub fn prepare_fomod_tree(
     picked: &[String],
     dest: &Path,
     env: &crate::fomod::FomodEnv<'_>,
+    progress: Option<&ProgressFn<'_>>,
 ) -> Result<modlab_core::files::DirSwap, String> {
     let files = checked_fomod_files(content_root, picked, env)?;
-    modlab_core::files::DirSwap::replace_with(data_root, dest, |staged| {
+    // A FOMOD always copies: the files picked are a subset of the archive.
+    let total: u64 = files
+        .iter()
+        .filter_map(|mapping| fs::metadata(content_root.join(&mapping.source)).ok())
+        .map(|meta| meta.len())
+        .sum();
+    let tally = Tally::new(total, progress);
+    let swap = modlab_core::files::DirSwap::replace_with(data_root, dest, |staged| {
         fs::create_dir_all(staged).map_err(|e| modlab_core::CoreError::Message(e.to_string()))?;
         for mapping in &files {
             let from = content_root.join(&mapping.source);
@@ -382,16 +440,19 @@ pub fn prepare_fomod_tree(
                 fs::create_dir_all(parent)
                     .map_err(|e| modlab_core::CoreError::Message(e.to_string()))?;
             }
-            fs::copy(&from, &to).map_err(|e| {
-                modlab_core::CoreError::Message(format!(
-                    "copie de {} : {e}",
-                    mapping.source.display()
-                ))
-            })?;
+            modlab_core::files::copy_file_with_progress(&from, &to, &mut |n| tally.add(n))
+                .map_err(|e| {
+                    modlab_core::CoreError::Message(format!(
+                        "copie de {} : {e}",
+                        mapping.source.display()
+                    ))
+                })?;
         }
         Ok(())
     })
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    tally.finish();
+    Ok(swap)
 }
 
 #[cfg(test)]
@@ -686,7 +747,7 @@ mod tests {
             file_state: &|_| crate::fomod::FileState::Missing,
             game_version: None,
         };
-        let swap = prepare_fomod_tree(root.path(), &content, &[], &dest, &env).unwrap();
+        let swap = prepare_fomod_tree(root.path(), &content, &[], &dest, &env, None).unwrap();
         assert_eq!(fs::read(dest.join("out.txt")).unwrap(), b"high");
         swap.commit();
     }

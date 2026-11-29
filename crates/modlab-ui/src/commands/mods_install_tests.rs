@@ -139,7 +139,7 @@ impl Env {
                 if guided { Some(&read_branch) } else { None },
             )?
         };
-        let prepared = job.prepare(self.root(), content_root, &picked)?;
+        let prepared = job.prepare(self.root(), content_root, &picked, None)?;
         Ok((job, prepared))
     }
 
@@ -165,6 +165,7 @@ impl Env {
             &content_root.display().to_string(),
             &picked,
             guided,
+            None,
         )
         .map(|_| ())
     }
@@ -175,7 +176,7 @@ impl Env {
             let core = self.state.core.lock().unwrap();
             install_flow::begin_inspection(&core, registry(), mod_id)?
         };
-        inspection.stage(self.root(), mod_id)
+        inspection.stage(self.root(), mod_id, None)
     }
 }
 

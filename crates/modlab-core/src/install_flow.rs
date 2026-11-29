@@ -21,6 +21,7 @@ use crate::game_adapter::{
     ArchiveSource, BranchFileState, GameAdapter, PrepareInstall, PreparedMod, StagedMod,
 };
 use crate::instance_root::InstallTarget;
+use crate::progress::ProgressFn;
 use crate::{files, install, loadout, mod_measure, Core};
 
 /// Where a mod's temporary (unpacked) copy lives: `<data root>/staging/<mod id>`.
@@ -87,6 +88,15 @@ pub struct PendingInspection {
     adapter: &'static dyn GameAdapter,
 }
 
+/// Refuse to unpack an archive whose file is smaller than the size recorded
+/// at download time (a transfer that was cut short).
+fn ensure_archive_complete(core: &Core, mod_id: i64, archive_path: &Path) -> Result<(), String> {
+    let recorded = core
+        .select_linked_download_size(mod_id)
+        .map_err(|e| e.to_string())?;
+    crate::archive::ensure_complete(archive_path, recorded).map_err(|e| e.to_string())
+}
+
 /// Look the archive and its game up. The caller holds the database lock.
 pub fn begin_inspection(
     core: &Core,
@@ -94,20 +104,28 @@ pub fn begin_inspection(
     mod_id: i64,
 ) -> Result<PendingInspection, String> {
     let pending = crate::download::archived_mod(core, mod_id).map_err(|e| e.to_string())?;
+    ensure_archive_complete(core, mod_id, &pending.archive_path)?;
     let adapter = adapter_for_mod(core, registry, mod_id)?;
     Ok(PendingInspection { pending, adapter })
 }
 
 impl PendingInspection {
     /// Unpack and classify, as the game does. A previous temporary folder of
-    /// this mod goes to the trash first (the adapter does that).
-    pub fn stage(&self, data_root: &Path, mod_id: i64) -> Result<StagedMod, String> {
+    /// this mod goes to the trash first (the adapter does that). `progress`
+    /// is told `(bytes unpacked, total)`; it is the slow part of an install.
+    pub fn stage(
+        &self,
+        data_root: &Path,
+        mod_id: i64,
+        progress: Option<&ProgressFn<'_>>,
+    ) -> Result<StagedMod, String> {
         self.adapter.stage_archive(
             data_root,
             mod_id,
             &ArchiveSource {
                 name: &self.pending.name,
                 archive_path: &self.pending.archive_path,
+                progress,
             },
         )
     }
@@ -161,6 +179,7 @@ impl InstallJob {
         guided: Option<&ReadBranch<'_>>,
     ) -> Result<Self, String> {
         let pending = crate::download::archived_mod(core, mod_id).map_err(|e| e.to_string())?;
+        ensure_archive_complete(core, mod_id, &pending.archive_path)?;
         let adapter = registry
             .for_loadout(core, loadout_id)
             .map_err(|e| e.to_string())?
@@ -181,12 +200,14 @@ impl InstallJob {
 
     /// Copy the files into place, no database access. `content_root` came
     /// from the interface: it has to be this mod's own temporary folder (or,
-    /// for a plain install, the archive itself).
+    /// for a plain install, the archive itself). `progress` is told
+    /// `(bytes copied, total)`; a move within one volume reports nothing.
     pub fn prepare(
         &self,
         data_root: &Path,
         content_root: &Path,
         picked: &[String],
+        progress: Option<&ProgressFn<'_>>,
     ) -> Result<PreparedMod, String> {
         let archive = self
             .branch
@@ -217,6 +238,7 @@ impl InstallJob {
                 .as_ref()
                 .and_then(|branch| branch.game_version.as_deref()),
             branch_file,
+            progress,
         };
         match &self.branch {
             Some(_) => self.adapter.prepare_guided(&job),
@@ -308,6 +330,27 @@ fn trash_placed(data_root: &Path, placed: &[PathBuf]) {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn an_archive_smaller_than_its_recorded_download_size_is_refused() {
+        let core = Core::open_in_memory().unwrap();
+        let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.7z");
+        let started =
+            crate::download::begin(&core, "https://example.test/big.7z", "big.7z", &path, lo.id)
+                .unwrap();
+        // The row says 5 Mo were downloaded; only 1 Mo is on disk.
+        crate::download::complete(&core, started.download_id, Some(5 * 1_048_576), None, None)
+            .unwrap();
+        fs::write(&path, vec![0_u8; 1_048_576]).unwrap();
+
+        let err = ensure_archive_complete(&core, started.mod_id, &path).unwrap_err();
+        assert!(err.contains("incomplète (1.0 Mo sur 5.0 Mo)"), "{err}");
+
+        fs::write(&path, vec![0_u8; 5 * 1_048_576]).unwrap();
+        ensure_archive_complete(&core, started.mod_id, &path).unwrap();
+    }
 
     #[test]
     fn only_this_mods_own_stage_is_accepted() {
