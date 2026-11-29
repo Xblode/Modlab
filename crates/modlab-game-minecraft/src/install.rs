@@ -8,7 +8,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use modlab_core::game_adapter::{ArchiveSource, PrepareInstall, PreparedMod, StagedMod};
+use modlab_core::game_adapter::{
+    ArchiveSource, GameSection, PrepareInstall, PreparedMod, StagedMod,
+};
 use modlab_core::install::InstallAdjustments;
 use modlab_core::progress::Tally;
 
@@ -258,69 +260,184 @@ fn is_jar_name(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
 }
 
-fn classify_tree(extracted: &Path) -> Result<PackKind, String> {
-    if !extracted.is_dir() {
-        return Err("archive extraite introuvable".into());
-    }
-    let mut current = extracted.to_path_buf();
+/// The one rule that tells what an archive holds, as a pure function of the
+/// names of its files (`/`-separated, relative to the archive root). Jars at
+/// the root or in `mods/` first, then `pack.mcmeta`, then `shaders/`; a
+/// single wrapping folder is stepped into when only noise files sit beside it.
+/// The extracted folder and the zip listing both go through here
+/// ([`classify_tree`], [`download_page`]), so they cannot disagree.
+fn classify_names(names: &[String]) -> Result<Classified, String> {
+    let names: Vec<String> = names
+        .iter()
+        .map(|name| name.replace('\\', "/").trim_start_matches("./").to_string())
+        .filter(|name| !name.is_empty() && !name.ends_with('/'))
+        .collect();
+    let mut prefix = String::new();
     loop {
-        let jars = jars_here(&current);
+        let rests: Vec<&str> = names
+            .iter()
+            .filter_map(|name| name.strip_prefix(prefix.as_str()))
+            .collect();
+        let mut jars: Vec<String> = Vec::new();
+        let mut has_mcmeta = false;
+        let mut has_shaders = false;
+        let mut dirs: Vec<&str> = Vec::new();
+        let mut files: Vec<&str> = Vec::new();
+        for rest in &rests {
+            match rest.split_once('/') {
+                None => {
+                    if is_jar_file_name(rest) {
+                        jars.push(format!("{prefix}{rest}"));
+                    }
+                    if rest.eq_ignore_ascii_case("pack.mcmeta") {
+                        has_mcmeta = true;
+                    }
+                    if !rest.starts_with('.') {
+                        files.push(rest);
+                    }
+                }
+                Some((dir, inner)) => {
+                    if dir.eq_ignore_ascii_case("mods")
+                        && !inner.contains('/')
+                        && is_jar_file_name(inner)
+                    {
+                        jars.push(format!("{prefix}{dir}/{inner}"));
+                    }
+                    if dir.eq_ignore_ascii_case("shaders") {
+                        has_shaders = true;
+                    }
+                    if !dir.starts_with('.') && !dirs.contains(&dir) {
+                        dirs.push(dir);
+                    }
+                }
+            }
+        }
         if !jars.is_empty() {
-            return Ok(PackKind::Jars(jars));
+            jars.sort();
+            return Ok(Classified {
+                kind: PackKind::Jars(jars.into_iter().map(PathBuf::from).collect()),
+                mixed: has_mcmeta || has_shaders,
+            });
         }
-        if current.join("pack.mcmeta").is_file() {
-            return Ok(PackKind::ResourcePack);
+        if has_mcmeta {
+            return Ok(Classified {
+                kind: PackKind::ResourcePack,
+                mixed: false,
+            });
         }
-        if current.join("shaders").is_dir() {
-            return Ok(PackKind::ShaderPack);
+        if has_shaders {
+            return Ok(Classified {
+                kind: PackKind::ShaderPack,
+                mixed: false,
+            });
         }
-        let (dirs, files) = list_entries(&current)?;
         let noise = files.iter().all(|name| is_noise(name));
         if dirs.len() == 1 && noise {
-            current = current.join(&dirs[0]);
+            prefix = format!("{prefix}{}/", dirs[0]);
             continue;
         }
         return Err(REFUSAL.to_string());
     }
 }
 
-fn jars_here(dir: &Path) -> Vec<PathBuf> {
-    let mut out = jars_in(dir);
-    let mods = dir.join("mods");
-    if mods.is_dir() {
-        out.extend(jars_in(&mods));
+/// What [`classify_names`] found. `mixed`: jars sit beside a pack marker at
+/// the same level; the jars win to install, but the archive is not a plain mod.
+struct Classified {
+    kind: PackKind,
+    mixed: bool,
+}
+
+/// The extracted folder, read through [`classify_names`]. Jar paths come back
+/// absolute (under `extracted`).
+fn classify_tree(extracted: &Path) -> Result<PackKind, String> {
+    if !extracted.is_dir() {
+        return Err("archive extraite introuvable".into());
     }
-    out.sort();
-    out
+    let mut names = Vec::new();
+    collect_file_names(extracted, extracted, &mut names)?;
+    let kind = classify_names(&names)?.kind;
+    Ok(match kind {
+        PackKind::Jars(jars) => {
+            PackKind::Jars(jars.iter().map(|jar| extracted.join(jar)).collect())
+        }
+        other => other,
+    })
 }
 
-fn jars_in(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && is_jar_name(path))
-        .collect()
-}
-
-fn list_entries(dir: &Path) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
+/// Every file under `dir` as a `/`-separated path relative to `root`. Not
+/// capped: the folder is already on disk and the install needs the whole truth.
+fn collect_file_names(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            dirs.push(name);
-        } else {
-            files.push(name);
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_dir() {
+            collect_file_names(root, &entry.path(), out)?;
+        } else if let Ok(rel) = entry.path().strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
-    Ok((dirs, files))
+    Ok(())
+}
+
+fn is_jar_file_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+}
+
+/// Which page a downloaded archive belongs to, from its file names.
+/// A jar's own content (class files, mod metadata) is a mod, whatever else
+/// it carries (many mods ship a `pack.mcmeta`). A plain archive of jars is a
+/// mod; a resource or shader pack with no jar goes to Packs; a mix of jars and
+/// a pack, or anything else, has no confident answer.
+pub(crate) fn download_page(names: &[String]) -> Option<GameSection> {
+    if looks_like_a_jar(names) {
+        return Some(GameSection::Mods);
+    }
+    match classify_names(names) {
+        Ok(Classified {
+            kind: PackKind::Jars(_),
+            mixed: false,
+        }) => Some(GameSection::Mods),
+        Ok(Classified {
+            kind: PackKind::ResourcePack | PackKind::ShaderPack,
+            ..
+        }) => Some(GameSection::Packs),
+        _ => None,
+    }
+}
+
+/// `"resource"` or `"shader"` when the names are a pack of that kind (the
+/// same rule as the install), else `None`.
+pub(crate) fn pack_kind(names: &[String]) -> Option<&'static str> {
+    match classify_names(names) {
+        Ok(Classified {
+            kind: PackKind::ResourcePack,
+            ..
+        }) => Some("resource"),
+        Ok(Classified {
+            kind: PackKind::ShaderPack,
+            ..
+        }) => Some("shader"),
+        _ => None,
+    }
+}
+
+fn looks_like_a_jar(names: &[String]) -> bool {
+    names.iter().any(|name| {
+        let name = name.replace('\\', "/").to_ascii_lowercase();
+        name.ends_with(".class")
+            || matches!(
+                name.as_str(),
+                "fabric.mod.json"
+                    | "quilt.mod.json"
+                    | "mcmod.info"
+                    | "meta-inf/mods.toml"
+                    | "meta-inf/neoforge.mods.toml"
+                    | "meta-inf/manifest.mf"
+            )
+    })
 }
 
 fn is_noise(name: &str) -> bool {
@@ -646,5 +763,259 @@ mod tests {
             panic!("shader zip");
         };
         assert_eq!(primary, root.join("shaderpacks").join("complementary.zip"));
+    }
+
+    // Characterization (AP0) of `classify_tree`: the base for the AP4 parity
+    // test against the future name-based rule.
+
+    fn touch(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"x").unwrap();
+    }
+
+    fn jar_names(kind: PackKind) -> Vec<String> {
+        let PackKind::Jars(jars) = kind else {
+            panic!("expected jars");
+        };
+        jars.iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn classify_tree_finds_jars_at_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("b.jar"));
+        touch(&dir.path().join("a.JAR"));
+        touch(&dir.path().join("readme.txt"));
+        let kind = classify_tree(dir.path()).unwrap();
+        assert_eq!(jar_names(kind), vec!["a.JAR", "b.jar"]);
+    }
+
+    #[test]
+    fn classify_tree_finds_jars_inside_mods() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("mods").join("sodium.jar"));
+        touch(&dir.path().join("config").join("sodium.json"));
+        let kind = classify_tree(dir.path()).unwrap();
+        assert_eq!(jar_names(kind), vec!["sodium.jar"]);
+    }
+
+    #[test]
+    fn classify_tree_unwraps_a_single_wrapping_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("Pack v1").join("mods").join("lithium.jar"));
+        touch(&dir.path().join("Thumbs.db"));
+        let kind = classify_tree(dir.path()).unwrap();
+        assert_eq!(jar_names(kind), vec!["lithium.jar"]);
+    }
+
+    #[test]
+    fn classify_tree_recognises_a_resource_pack_by_pack_mcmeta() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("pack.mcmeta"));
+        touch(&dir.path().join("assets").join("minecraft").join("a.png"));
+        assert!(matches!(
+            classify_tree(dir.path()),
+            Ok(PackKind::ResourcePack)
+        ));
+    }
+
+    #[test]
+    fn classify_tree_recognises_a_resource_pack_inside_a_wrapping_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("Wrapped").join("pack.mcmeta"));
+        assert!(matches!(
+            classify_tree(dir.path()),
+            Ok(PackKind::ResourcePack)
+        ));
+    }
+
+    #[test]
+    fn classify_tree_recognises_a_shader_pack_by_its_shaders_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("shaders").join("final.fsh"));
+        assert!(matches!(
+            classify_tree(dir.path()),
+            Ok(PackKind::ShaderPack)
+        ));
+    }
+
+    #[test]
+    fn classify_tree_lets_jars_win_over_pack_mcmeta_in_a_mixed_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("mod.jar"));
+        touch(&dir.path().join("pack.mcmeta"));
+        let kind = classify_tree(dir.path()).unwrap();
+        assert_eq!(jar_names(kind), vec!["mod.jar"]);
+    }
+
+    #[test]
+    fn classify_tree_lets_pack_mcmeta_win_over_shaders_when_both_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("pack.mcmeta"));
+        touch(&dir.path().join("shaders").join("final.fsh"));
+        assert!(matches!(
+            classify_tree(dir.path()),
+            Ok(PackKind::ResourcePack)
+        ));
+    }
+
+    #[test]
+    fn classify_tree_refuses_an_empty_tree_and_unknown_content() {
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(classify_tree(empty.path()).err().as_deref(), Some(REFUSAL));
+
+        let unknown = tempfile::tempdir().unwrap();
+        touch(&unknown.path().join("Data").join("meshes").join("a.nif"));
+        touch(&unknown.path().join("other").join("b.txt"));
+        assert_eq!(
+            classify_tree(unknown.path()).err().as_deref(),
+            Some(REFUSAL)
+        );
+
+        let missing = unknown.path().join("nope");
+        assert!(classify_tree(&missing).is_err());
+    }
+
+    #[test]
+    fn classify_tree_ignores_noise_files_and_hidden_entries_when_unwrapping() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("readme.md"));
+        touch(&dir.path().join("desktop.ini"));
+        touch(&dir.path().join(".DS_Store"));
+        touch(&dir.path().join(".hidden").join("x.bin"));
+        touch(&dir.path().join("inner").join("pack.mcmeta"));
+        assert!(matches!(
+            classify_tree(dir.path()),
+            Ok(PackKind::ResourcePack)
+        ));
+
+        // A real non-noise file beside the single folder blocks unwrapping.
+        let blocked = tempfile::tempdir().unwrap();
+        touch(&blocked.path().join("data.bin"));
+        touch(&blocked.path().join("inner").join("pack.mcmeta"));
+        assert!(classify_tree(blocked.path()).is_err());
+    }
+
+    // AP4: the name-based rule and the folder rule are one rule.
+
+    fn summary(result: Result<PackKind, String>, root: Option<&Path>) -> String {
+        match result {
+            Ok(PackKind::Jars(jars)) => {
+                let mut names: Vec<String> = jars
+                    .iter()
+                    .map(|jar| match root {
+                        Some(root) => jar
+                            .strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        None => jar.to_string_lossy().replace('\\', "/"),
+                    })
+                    .collect();
+                names.sort();
+                format!("jars {names:?}")
+            }
+            Ok(PackKind::ResourcePack) => "resource".into(),
+            Ok(PackKind::ShaderPack) => "shader".into(),
+            Err(message) => format!("refused {message}"),
+        }
+    }
+
+    fn parity_fixtures() -> Vec<Vec<&'static str>> {
+        vec![
+            vec!["b.jar", "a.JAR", "readme.txt"],
+            vec!["mods/sodium.jar", "config/sodium.json"],
+            vec!["Pack v1/mods/lithium.jar", "Thumbs.db"],
+            vec!["pack.mcmeta", "assets/minecraft/a.png"],
+            vec!["Wrapped/pack.mcmeta"],
+            vec!["shaders/final.fsh"],
+            vec!["mod.jar", "pack.mcmeta"],
+            vec!["pack.mcmeta", "shaders/final.fsh"],
+            vec!["Data/meshes/a.nif", "other/b.txt"],
+            vec![
+                "readme.md",
+                "desktop.ini",
+                ".DS_Store",
+                ".hidden/x.bin",
+                "inner/pack.mcmeta",
+            ],
+            vec!["data.bin", "inner/pack.mcmeta"],
+            vec!["Outer/Inner/pack.mcmeta"],
+            vec!["Outer/Inner/shaders/a.fsh", "Outer/notes.txt"],
+            vec!["Mods/a.jar", "Shaders/x.fsh"],
+        ]
+    }
+
+    #[test]
+    fn a_zip_listing_and_the_extracted_folder_always_get_the_same_answer() {
+        for fixture in parity_fixtures() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("folder");
+            fs::create_dir_all(&folder).unwrap();
+            for name in &fixture {
+                touch(&folder.join(name));
+            }
+            let zip = dir.path().join("a.zip");
+            let entries: Vec<(&str, &str)> = fixture.iter().map(|name| (*name, "x")).collect();
+            write_zip(&zip, &entries);
+
+            let (names, truncated) = modlab_core::archive::list_entry_names(&zip);
+            assert!(!truncated);
+            let from_zip = summary(classify_names(&names).map(|c| c.kind), None);
+            let from_folder = summary(classify_tree(&folder), Some(&folder));
+            assert_eq!(from_zip, from_folder, "fixture {fixture:?}");
+        }
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    #[test]
+    fn download_page_sorts_textures_shaders_jars_and_the_rest() {
+        let textures = names(&["pack.mcmeta", "pack.png", "assets/minecraft/a.png"]);
+        let shaders = names(&["shaders/final.fsh", "shaders/lib/a.glsl"]);
+        let jars = names(&["mods/sodium.jar", "config/a.json"]);
+        let wrapped = names(&[
+            "My Textures/pack.mcmeta",
+            "My Textures/assets/a.png",
+            "readme.txt",
+        ]);
+        assert_eq!(download_page(&textures), Some(GameSection::Packs));
+        assert_eq!(download_page(&shaders), Some(GameSection::Packs));
+        assert_eq!(download_page(&wrapped), Some(GameSection::Packs));
+        assert_eq!(download_page(&jars), Some(GameSection::Mods));
+        // Mixed: a mod and a pack in one archive has no confident answer.
+        assert_eq!(download_page(&names(&["a.jar", "pack.mcmeta"])), None);
+        assert_eq!(download_page(&names(&["a.jar", "shaders/x.fsh"])), None);
+        // Empty, unknown.
+        assert_eq!(download_page(&[]), None);
+        assert_eq!(download_page(&names(&["Data/a.nif", "x/y.txt"])), None);
+    }
+
+    #[test]
+    fn a_mod_jar_with_a_pack_mcmeta_inside_is_a_mod_not_a_pack() {
+        let jar = names(&[
+            "META-INF/MANIFEST.MF",
+            "fabric.mod.json",
+            "pack.mcmeta",
+            "assets/mod/lang/en_us.json",
+            "com/example/Main.class",
+        ]);
+        assert_eq!(download_page(&jar), Some(GameSection::Mods));
+        let forge = names(&["pack.mcmeta", "META-INF/mods.toml"]);
+        assert_eq!(download_page(&forge), Some(GameSection::Mods));
+    }
+
+    #[test]
+    fn the_adapter_answers_through_the_contract() {
+        use modlab_core::game_adapter::GameAdapter;
+        let pack = names(&["pack.mcmeta"]);
+        assert_eq!(
+            crate::MinecraftAdapter.download_page(&pack),
+            Some(GameSection::Packs)
+        );
     }
 }

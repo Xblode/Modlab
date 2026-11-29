@@ -54,7 +54,6 @@ export function LayoutShell({
   onOpenWeb,
   onOpenAi,
   onOpenConsole,
-  onOpenSearch,
   webButtonRef,
   hideTabs,
   tabs,
@@ -83,7 +82,6 @@ export function LayoutShell({
   onOpenWeb: () => void;
   onOpenAi: () => void;
   onOpenConsole: () => void;
-  onOpenSearch: () => void;
   webButtonRef?: RefObject<HTMLButtonElement | null>;
   /** Hides the title bar's tab strip — for a page not tied to any game tab
    * (Réglages, Profil, Communauté), showing the previous game's tabs would
@@ -211,7 +209,6 @@ export function LayoutShell({
           onOpenWeb={onOpenWeb}
           onOpenAi={onOpenAi}
           onOpenConsole={onOpenConsole}
-          onOpenSearch={onOpenSearch}
           webButtonRef={webButtonRef}
         />
 

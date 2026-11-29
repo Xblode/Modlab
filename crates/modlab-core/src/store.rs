@@ -21,6 +21,51 @@ use std::path::{Path, PathBuf};
 
 const COPY_BUFFER_SIZE: usize = 64 * 1024;
 
+/// Read `reader` to its end in fixed-size chunks, hashing each chunk with
+/// BLAKE3 and, when `sink` is given, writing it there too. Returns the
+/// hex-encoded hash, or `None` when `stop` said so between two chunks. The one
+/// hashing loop of the crate: [`Store::put_file`] (hash and copy in one pass),
+/// [`hash_file`] and [`hash_file_until`] (hash only) all run it.
+fn hash_stream(
+    reader: &mut impl Read,
+    mut sink: Option<&mut dyn Write>,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<Option<String>> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; COPY_BUFFER_SIZE];
+    loop {
+        if stop() {
+            return Ok(None);
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        if let Some(sink) = sink.as_mut() {
+            sink.write_all(&buf[..n])?;
+        }
+    }
+    Ok(Some(hasher.finalize().to_hex().to_string()))
+}
+
+/// The content hash of a file (hex-encoded BLAKE3), the same value
+/// [`Store::put_file`] returns for it. Streams the file, never loads it whole,
+/// and writes nothing. Blocking and as slow as the disk: call it off any lock.
+pub fn hash_file(path: &Path) -> io::Result<String> {
+    // `stop` never fires here, so there is always a hash.
+    hash_file_until(path, &|| false)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "hash interrupted"))
+}
+
+/// [`hash_file`] that asks `stop` before every chunk (64 KiB) and gives up with
+/// `Ok(None)` as soon as it says true: a background pass uses it to stop within
+/// milliseconds when the app closes, instead of finishing a multi-gigabyte read.
+pub fn hash_file_until(path: &Path, stop: &dyn Fn() -> bool) -> io::Result<Option<String>> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    hash_stream(&mut reader, None, stop)
+}
+
 pub struct Store {
     root: PathBuf,
 }
@@ -47,19 +92,8 @@ impl Store {
     pub fn put_file(&self, source: &Path) -> io::Result<String> {
         let mut reader = BufReader::new(fs::File::open(source)?);
         let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
-        let mut hasher = blake3::Hasher::new();
-
-        let mut buf = [0u8; COPY_BUFFER_SIZE];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            tmp.write_all(&buf[..n])?;
-        }
-
-        let hash = hasher.finalize().to_hex().to_string();
+        let hash = hash_stream(&mut reader, Some(&mut tmp), &|| false)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "hash interrupted"))?;
         let dest = self.blob_path(&hash);
         if !dest.exists() {
             fs::create_dir_all(dest.parent().expect("blob path always has a parent"))?;
@@ -165,5 +199,63 @@ mod tests {
             1,
             "expected only the sharded blob dir, found: {entries:?}"
         );
+    }
+
+    /// A deterministic pseudo-random body, several buffers long, with a tail
+    /// that is not a whole buffer.
+    fn big_body() -> Vec<u8> {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        (0..(5 * 1024 * 1024 + 123))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hash_file_is_deterministic_and_matches_what_the_store_names_the_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(store_dir.path()).unwrap();
+        let a = write_temp_file(dir.path(), "a.bin", b"same content");
+        let b = write_temp_file(dir.path(), "b.bin", b"same content");
+        let c = write_temp_file(dir.path(), "c.bin", b"other content");
+        let empty = write_temp_file(dir.path(), "empty.bin", b"");
+
+        let hash = hash_file(&a).unwrap();
+        assert_eq!(hash, hash_file(&a).unwrap(), "same file, same hash");
+        assert_eq!(hash, hash_file(&b).unwrap(), "same bytes, same hash");
+        assert_ne!(hash, hash_file(&c).unwrap());
+        assert_eq!(
+            hash,
+            store.put_file(&a).unwrap(),
+            "same value as the store's"
+        );
+        assert_eq!(
+            hash_file(&empty).unwrap(),
+            blake3::hash(b"").to_hex().to_string()
+        );
+        assert!(hash_file(&dir.path().join("missing.bin")).is_err());
+    }
+
+    #[test]
+    fn hash_file_streams_a_multi_megabyte_file_to_the_same_hash_as_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = big_body();
+        let file = write_temp_file(dir.path(), "big.bin", &body);
+
+        assert_eq!(
+            hash_file(&file).unwrap(),
+            blake3::hash(&body).to_hex().to_string()
+        );
+
+        // One flipped byte in the last buffer changes the hash.
+        let mut other = body.clone();
+        *other.last_mut().unwrap() ^= 1;
+        let changed = write_temp_file(dir.path(), "big2.bin", &other);
+        assert_ne!(hash_file(&file).unwrap(), hash_file(&changed).unwrap());
     }
 }

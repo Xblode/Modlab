@@ -11,6 +11,7 @@
 //! the human's click starts it, and a file in a shared folder with everything
 //! else is not.
 
+use modlab_core::archives::{self, TrashOutcome, Verdict};
 use modlab_core::{download, Core};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager, Webview};
@@ -96,6 +97,29 @@ pub struct CapturedDownload {
     pub mod_id: Option<i64>,
 }
 
+/// Emitted once the content hash of a finished download is known and any
+/// duplicate has been dealt with, so the Mods table can leave « Vérification ».
+/// `outcome` is `registered` (first file with this content), `merged` (an
+/// identical archive was already on file: this copy went to the internal
+/// trash and the mod now uses that archive), `replaced` (the known archive had
+/// lost its file and this one took its place) or `unverified` (no hash; the
+/// row is usable).
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadVerified {
+    pub download_id: i64,
+    pub mod_id: i64,
+    pub loadout_id: Option<i64>,
+    pub file_name: String,
+    pub outcome: String,
+    /// The archive file the mod uses now.
+    pub path: String,
+    /// Set when this transfer's line was a second line for a mod the instance
+    /// already had: the line was hidden (recoverable) and the existing one is
+    /// untouched. The sentence the shell shows.
+    pub message: Option<String>,
+}
+
 /// Page and host captured when a transfer starts. The finish event uses
 /// this when the download was not filed into a loadout at the start.
 #[derive(Clone)]
@@ -150,6 +174,7 @@ pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
     let Some(state) = webview.try_state::<AppState>() else {
         return;
     };
+    forget_cancelled(url);
     // Same URL already in flight (double DownloadStarting / redirect echo):
     // reuse that row and path — a second `begin` would leave a stuck twin.
     if let Some(existing) = peek_in_flight_by_url(&state, url) {
@@ -273,6 +298,243 @@ pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
             eprintln!("[dl] pas de ligne au démarrage de {url} : {e}");
         }
     }
+}
+
+/// Emitted when a download the human clicked was cancelled before any byte
+/// arrived because the library already holds that file. The placeholder row
+/// `download://started` announced is gone; the shell forgets the transfer and
+/// says `message`.
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadSkipped {
+    pub download_id: i64,
+    /// The line created in this instance on the existing archive, for `reused`.
+    pub mod_id: Option<i64>,
+    pub loadout_id: i64,
+    pub file_name: String,
+    /// `already_in_instance` (nothing added) or `reused` (a line was added).
+    pub kind: String,
+    /// French sentence for the shell.
+    pub message: String,
+}
+
+/// URLs whose transfer this module cancelled, with the moment. WebView2 may
+/// still report such a transfer as ended; that report must not turn into a
+/// « téléchargement interrompu » toast or abandon an unrelated row.
+static CANCELLED_URLS: std::sync::Mutex<Vec<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How long a cancelled URL is remembered.
+const CANCELLED_MEMORY: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn remember_cancelled(url: &str) {
+    if let Ok(mut guard) = CANCELLED_URLS.lock() {
+        guard.retain(|(_, at)| at.elapsed() < CANCELLED_MEMORY);
+        guard.push((url.to_string(), std::time::Instant::now()));
+    }
+}
+
+/// A new transfer of this URL is starting: the old cancellation is over.
+fn forget_cancelled(url: &str) {
+    if let Ok(mut guard) = CANCELLED_URLS.lock() {
+        guard.retain(|(known, _)| !urls_match(known, url));
+    }
+}
+
+/// True (once) when the end report is that of a transfer this module cancelled.
+fn consume_cancelled(url: &str) -> bool {
+    let Ok(mut guard) = CANCELLED_URLS.lock() else {
+        return false;
+    };
+    guard.retain(|(_, at)| at.elapsed() < CANCELLED_MEMORY);
+    match guard.iter().position(|(known, _)| urls_match(known, url)) {
+        Some(idx) => {
+            guard.remove(idx);
+            true
+        }
+        None => false,
+    }
+}
+
+/// WebView2 has announced the transfer (`DownloadStarting`, after `on_requested`
+/// filed its row): the size is known now. Ask the Core whether the library
+/// already holds this file (same name without ` (n)`, same size). If so, the
+/// Core adds the line this instance lacks, the placeholder row is dropped, and
+/// `true` tells the caller to cancel the transfer: nothing is downloaded, which
+/// is the human's own click answered from what is already on disk. Without an
+/// announced size, a reliable name, or a file at that size, or on any error,
+/// the answer is `false` and the download goes on (the content hash after the
+/// transfer is the safety net).
+pub fn on_starting(app: &AppHandle, url: &str, announced: Option<u64>) -> bool {
+    use modlab_core::archives::PreDownload;
+    let Some(announced) = announced else {
+        return false;
+    };
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    let Some(item) = peek_in_flight_by_url(&state, url) else {
+        return false;
+    };
+    // Read, not taken: if the download goes on after all, the finish hook
+    // still finds its snapshot.
+    let origin = state.pending_origins.lock().ok().and_then(|guard| {
+        guard
+            .iter()
+            .find(|pending| urls_match(&pending.file_url, url))
+            .map(|pending| download::DownloadOrigin {
+                source_host: pending.source_host.clone(),
+                page_url: pending.page_url.clone(),
+            })
+    });
+    let recognized = modlab_game_skyrim::tool_archive::recognize(&item.file_name, url);
+    let (known, added) = {
+        let Ok(core) = state.core.lock() else {
+            return false;
+        };
+        let decision = match archives::decide_before_download(
+            &core,
+            item.loadout_id,
+            &item.file_name,
+            Some(announced),
+        ) {
+            Ok(decision) => decision,
+            Err(e) => {
+                eprintln!("[dl] décision avant téléchargement impossible : {e}");
+                return false;
+            }
+        };
+        let (known, added) = match decision {
+            PreDownload::NoMatch => return false,
+            PreDownload::AlreadyInInstance { known, mod_name } => (known, Err(mod_name)),
+            PreDownload::Reuse(known) => {
+                let added = download::reuse_known(
+                    &core,
+                    item.loadout_id,
+                    &known,
+                    url,
+                    &item.file_name,
+                    origin.as_ref(),
+                    recognized
+                        .as_ref()
+                        .map(|tool| (tool.display_name, tool.version.as_deref())),
+                );
+                match added {
+                    Ok(mod_id) => (known, Ok(mod_id)),
+                    Err(e) => {
+                        eprintln!("[dl] archive connue non réutilisée : {e}");
+                        return false;
+                    }
+                }
+            }
+        };
+        // The placeholder is dropped only once the answer is in place.
+        match download::skip_started(&core, item.download_id, &known.file_name) {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                eprintln!("[dl] ligne de départ introuvable : le téléchargement continue");
+                return false;
+            }
+        }
+        (known, added)
+    };
+    let _ = take_in_flight_by_id(&state, item.download_id);
+    let _ = take_pending(&state, url);
+    remember_cancelled(url);
+    eprintln!(
+        "[dl] {} déjà connu ({}, {} octets) : transfert annulé, rien n'est téléchargé",
+        item.file_name,
+        known.path.display(),
+        known.size
+    );
+    let shown = modlab_core::filename_meta::parse_file_name(&item.file_name).name;
+    let (kind, mod_id, message) = match added {
+        Ok(mod_id) => (
+            "reused",
+            Some(mod_id),
+            format!("« {shown} » était déjà dans ta bibliothèque : archive réutilisée."),
+        ),
+        Err(mod_name) => (
+            "already_in_instance",
+            None,
+            format!("« {mod_name} » est déjà dans cette instance."),
+        ),
+    };
+    let _ = app.emit(
+        "download://skipped",
+        DownloadSkipped {
+            download_id: item.download_id,
+            mod_id,
+            loadout_id: item.loadout_id,
+            file_name: item.file_name.clone(),
+            kind: kind.to_string(),
+            message,
+        },
+    );
+    if let Some(mod_id) = mod_id {
+        let app = app.clone();
+        let loadout_id = item.loadout_id;
+        std::thread::spawn(move || {
+            let Some(state) = app.try_state::<AppState>() else {
+                return;
+            };
+            let Ok(core) = state.core.lock() else {
+                return;
+            };
+            if let Err(err) = crate::enrich_mod_file(&core, loadout_id, mod_id) {
+                eprintln!("[dl] métadonnées non lues : {err}");
+            }
+            drop(core);
+            // The archive was already known: its line in this instance is
+            // sorted (and a pack installed) exactly like a fresh download.
+            crate::pack_install::settle(&app, &state, mod_id, loadout_id);
+        });
+    }
+    sweep_cancelled_file(app, item.path);
+    true
+}
+
+/// A cancelled transfer should leave no file. If one shows up at the path the
+/// transfer was going to write (a stub), it goes to the internal trash, never
+/// `remove_file`, and only while nothing else uses that path.
+fn sweep_cancelled_file(app: &AppHandle, path: PathBuf) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for pause in [0_u64, 1_500, 5_000] {
+            std::thread::sleep(std::time::Duration::from_millis(pause));
+            if !path.is_file() {
+                continue;
+            }
+            let Some(state) = app.try_state::<AppState>() else {
+                return;
+            };
+            if in_flight_at(&state, &path) {
+                return;
+            }
+            let Ok(core) = state.core.lock() else {
+                return;
+            };
+            if download::ledger_has_path(&core, &path).unwrap_or(true) {
+                return;
+            }
+            match modlab_core::files::move_to_trash(&state.data_root, &path) {
+                Ok(to) => eprintln!(
+                    "[dl] reste d'un transfert annulé mis à la corbeille : {}",
+                    to.display()
+                ),
+                Err(e) => eprintln!("[dl] reste d'un transfert annulé laissé en place : {e}"),
+            }
+            return;
+        }
+    });
+}
+
+fn in_flight_at(state: &AppState, path: &Path) -> bool {
+    state
+        .in_flight
+        .lock()
+        .map(|guard| guard.iter().any(|item| same_file(&item.path, path)))
+        .unwrap_or(true)
 }
 
 /// Record the finished file in the Core and tell the shell about it.
@@ -428,6 +690,12 @@ fn finish(app: &AppHandle, url: &str, path: Option<PathBuf>, success: bool, mode
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
+    // A transfer this module cancelled (file already in the library): its end
+    // report is not a failure, and it has no row to promote or abandon.
+    if consume_cancelled(url) {
+        eprintln!("[dl] fin d'un transfert annulé ignorée : {url}");
+        return;
+    }
     let pending = match mode {
         FinishMode::Full => take_pending(&state, url),
         FinishMode::TrackedOnly => None,
@@ -528,20 +796,54 @@ fn finish(app: &AppHandle, url: &str, path: Option<PathBuf>, success: bool, mode
     };
     drop(core);
 
-    // A dedup means `path` (what the browser just wrote) is now a redundant
-    // copy of the existing capture's own file — clean it up and report the
-    // existing one instead, so the shell shows one entry, not two.
+    // A dedup means a capture with the same name and size is on file. That
+    // is a hint, not a proof: the new file goes to the internal trash only
+    // when its bytes are the same too (same hash), and the shell then shows
+    // the existing entry. A file with other bytes is filed as its own capture.
+    // Nothing here deletes a file for good.
     let (download_id, reported_path) = match outcome {
         download::CaptureOutcome::New(id) => (id, path),
         download::CaptureOutcome::Deduped {
             existing_id,
             existing_path,
-        } => {
-            if !same_file(&existing_path, &path) {
-                let _ = std::fs::remove_file(&path);
+        } => match archives::trash_duplicate_file(&state.data_root, &path, &existing_path) {
+            Ok(TrashOutcome::Trashed(to)) => {
+                eprintln!(
+                    "[dl] doublon de {} mis à la corbeille : {}",
+                    existing_path.display(),
+                    to.display()
+                );
+                (existing_id, existing_path)
             }
-            (existing_id, existing_path)
-        }
+            Ok(TrashOutcome::Different) => {
+                eprintln!(
+                    "[dl] même nom et même taille que {} mais pas le même contenu : classé à part",
+                    existing_path.display()
+                );
+                let Ok(core) = state.core.lock() else { return };
+                let Ok(own) = download::capture_unmerged_with_origin(
+                    &core,
+                    url,
+                    &file_name,
+                    &path,
+                    size,
+                    filed_origin.as_ref(),
+                ) else {
+                    eprintln!("[dl] capture impossible pour {url}");
+                    return;
+                };
+                drop(core);
+                (own.id(), path)
+            }
+            Ok(TrashOutcome::Kept(reason)) => {
+                eprintln!("[dl] doublon laissé en place ({reason})");
+                (existing_id, existing_path)
+            }
+            Err(e) => {
+                eprintln!("[dl] doublon laissé en place, non vérifié : {e}");
+                (existing_id, existing_path)
+            }
+        },
     };
 
     let _ = app.emit(
@@ -588,18 +890,13 @@ fn promote_tracked(
             let loadout_id = finished.loadout_id;
             let mod_id = finished.mod_id;
             drop(core);
-            if let Some(extra) = &finished.redundant_path {
-                if !same_file(extra, &finished.archive_path) {
-                    let _ = std::fs::remove_file(extra);
-                }
-            }
-            // Emit before metadata reads so the UI leaves « téléchargement »
-            // even when jar/archive parsing is slow (Minecraft freeze).
+            // Emit before the hash and the metadata reads so the UI leaves
+            // « téléchargement » even when they are slow (Minecraft freeze).
             let _ = app.emit(
                 "download://captured",
                 CapturedDownload {
                     download_id: finished.download_id,
-                    file_name: finished.file_name,
+                    file_name: finished.file_name.clone(),
                     url: url.to_string(),
                     path: finished.archive_path.display().to_string(),
                     already_filed: true,
@@ -608,20 +905,18 @@ fn promote_tracked(
                     mod_id: Some(mod_id),
                 },
             );
-            if let Some(loadout_id) = loadout_id {
-                let app = app.clone();
-                std::thread::spawn(move || {
-                    let Some(state) = app.try_state::<AppState>() else {
-                        return;
-                    };
-                    let Ok(core) = state.core.lock() else {
-                        return;
-                    };
-                    if let Err(err) = crate::enrich_mod_file(&core, loadout_id, mod_id) {
-                        eprintln!("[dl] métadonnées non lues : {err}");
-                    }
-                });
-            }
+            // The slow work (the content hash, then the metadata) runs off the
+            // lock, on its own thread, in that order: the metadata is read from
+            // the file that is kept, not from a duplicate about to be trashed.
+            let after = AfterFinish {
+                download_id: finished.download_id,
+                mod_id,
+                loadout_id,
+                file_name: finished.file_name,
+                archive_to_verify: finished.archive_to_verify,
+            };
+            let app = app.clone();
+            std::thread::spawn(move || after_finish(&app, &after));
             PromoteResult::Emitted
         }
         Err(e) => {
@@ -640,6 +935,114 @@ fn promote_tracked(
             PromoteResult::Failed
         }
     }
+}
+
+/// What the thread started after a finished download needs.
+struct AfterFinish {
+    download_id: i64,
+    mod_id: i64,
+    loadout_id: Option<i64>,
+    file_name: String,
+    archive_to_verify: Option<i64>,
+}
+
+/// After a finished download, off the UI thread: the content hash (and the
+/// duplicate it may reveal), then the metadata read from the file that is kept.
+fn after_finish(app: &AppHandle, after: &AfterFinish) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if let Some(archive_id) = after.archive_to_verify {
+        verify_archive(app, &state, after, archive_id);
+    }
+    if let Some(loadout_id) = after.loadout_id {
+        let Ok(core) = state.core.lock() else {
+            return;
+        };
+        if let Err(err) = crate::enrich_mod_file(&core, loadout_id, after.mod_id) {
+            eprintln!("[dl] métadonnées non lues : {err}");
+        }
+        drop(core);
+        // Last: the file is verified and its facts are read. The game says
+        // which page it belongs to; a pack is installed by itself.
+        crate::pack_install::settle(app, &state, after.mod_id, loadout_id);
+    }
+}
+
+/// Plan under the lock, read the file with the lock free, apply under the
+/// lock: a multi-gigabyte archive must not stop the database while it is read.
+fn verify_archive(app: &AppHandle, state: &AppState, after: &AfterFinish, archive_id: i64) {
+    let job = {
+        let Ok(core) = state.core.lock() else {
+            return;
+        };
+        match archives::plan_verification(&core, archive_id) {
+            Ok(Some(job)) => job,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("[dl] vérification impossible à préparer : {e}");
+                return;
+            }
+        }
+    };
+    let hashed = archives::compute_hash(&job);
+    if let Err(e) = &hashed {
+        eprintln!("[dl] empreinte non calculée : {e}");
+    }
+    let verdict = {
+        let Ok(core) = state.core.lock() else {
+            return;
+        };
+        archives::finish_verification(&core, &state.data_root, &job, hashed)
+    };
+    let mut message = None;
+    let path = match &verdict {
+        Verdict::Merged {
+            kept_path,
+            discarded_path,
+            trashed_to,
+            retired,
+            ..
+        } => {
+            if let Some(line) = retired.first() {
+                message = Some(format!("« {} » est déjà dans cette instance.", line.name));
+            }
+            eprintln!(
+                "[dl] {} est identique à {} : doublon mis à la corbeille ({})",
+                discarded_path.display(),
+                kept_path.display(),
+                trashed_to.display()
+            );
+            kept_path.clone()
+        }
+        Verdict::Stale => return,
+        Verdict::Unverified { reason } => {
+            eprintln!(
+                "[dl] {} laissé sans empreinte : {reason}",
+                job.path.display()
+            );
+            job.path.clone()
+        }
+        Verdict::Replaced { retired, .. } => {
+            if let Some(line) = retired.first() {
+                message = Some(format!("« {} » est déjà dans cette instance.", line.name));
+            }
+            job.path.clone()
+        }
+        Verdict::Registered => job.path.clone(),
+    };
+    let _ = app.emit(
+        "download://verified",
+        DownloadVerified {
+            download_id: after.download_id,
+            mod_id: after.mod_id,
+            loadout_id: after.loadout_id,
+            file_name: after.file_name.clone(),
+            outcome: verdict.kind().to_string(),
+            path: path.display().to_string(),
+            message,
+        },
+    );
 }
 
 fn download_already_filed(core: &Core, path: &Path, file_name: &str) -> bool {
@@ -822,8 +1225,38 @@ fn path_key(path: &Path) -> String {
 
 #[cfg(test)]
 mod matching_tests {
-    use super::{file_ready, path_key, same_file, urls_match};
+    use super::{
+        consume_cancelled, file_ready, forget_cancelled, path_key, remember_cancelled, same_file,
+        urls_match,
+    };
     use std::path::Path;
+
+    #[test]
+    fn a_cancelled_transfer_is_ignored_once_and_forgotten_when_the_url_starts_again() {
+        let url = "https://cdn.example.test/cancel-test/a.7z?token=1";
+        assert!(!consume_cancelled(url), "nothing cancelled yet");
+
+        remember_cancelled(url);
+        assert!(
+            consume_cancelled("https://cdn.example.test/cancel-test/a.7z?token=2"),
+            "the end report may carry another token"
+        );
+        assert!(!consume_cancelled(url), "only once");
+
+        remember_cancelled(url);
+        forget_cancelled(url);
+        assert!(
+            !consume_cancelled(url),
+            "a new transfer of the same URL is a real one"
+        );
+
+        remember_cancelled(url);
+        assert!(
+            !consume_cancelled("https://cdn.example.test/cancel-test/other.7z"),
+            "another URL is not affected"
+        );
+        assert!(consume_cancelled(url));
+    }
 
     #[test]
     fn a_partial_file_is_not_ready_once_the_full_size_is_known() {
@@ -864,5 +1297,102 @@ mod matching_tests {
             begin,
             "https://cdn.modrinth.com/data/other/sodium.jar"
         ));
+    }
+}
+
+#[cfg(test)]
+mod destination_tests {
+    use super::unique_destination;
+    use modlab_core::archives::{self, Verdict};
+    use modlab_core::{download, loadout, Core};
+
+    #[test]
+    fn a_name_collision_gets_a_numbered_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            unique_destination(dir.path(), "X.zip"),
+            dir.path().join("X.zip"),
+            "a free name is kept"
+        );
+        std::fs::write(dir.path().join("X.zip"), b"a").unwrap();
+        assert_eq!(
+            unique_destination(dir.path(), "X.zip"),
+            dir.path().join("X (2).zip")
+        );
+        std::fs::write(dir.path().join("X (2).zip"), b"a").unwrap();
+        assert_eq!(
+            unique_destination(dir.path(), "X.zip"),
+            dir.path().join("X (3).zip")
+        );
+        // No extension: the suffix goes after the whole name.
+        std::fs::write(dir.path().join("README"), b"a").unwrap();
+        assert_eq!(
+            unique_destination(dir.path(), "README"),
+            dir.path().join("README (2)")
+        );
+    }
+
+    /// Was `identical_files_under_suffixed_names_stay_two_archives` (AP0): two
+    /// byte-identical files, `X.zip` and `X (2).zip`, stayed two archives
+    /// because the name-and-size dedup did not see them as the same. Now the
+    /// suffix only protects the first file while the second transfers; once
+    /// the content hash is known the copy goes to the trash and both mods use
+    /// `X.zip`. A file of the same name with other bytes stays its own archive.
+    #[test]
+    fn identical_files_under_suffixed_names_become_one_archive_after_the_hash() {
+        let core = Core::open_in_memory().unwrap();
+        // Two instances, so each keeps its line (one instance would keep one).
+        let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
+        let lo2 = loadout::create(&core, "skyrimse", "Other").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let name_of = |p: &std::path::Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        let land = |loadout_id: i64, url: &str, path: &std::path::Path, bytes: &[u8]| {
+            let started = download::begin(&core, url, &name_of(path), path, loadout_id).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            download::complete(
+                &core,
+                started.download_id,
+                Some(bytes.len() as i64),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let first = dir.path().join("X.zip");
+        let one = land(lo.id, "https://example.test/x", &first, b"same-bytes");
+        archives::verify(&core, data.path(), one.archive_to_verify.unwrap()).unwrap();
+        let second = unique_destination(dir.path(), "X.zip");
+        assert_eq!(second, dir.path().join("X (2).zip"));
+        let two = land(lo2.id, "https://example.test/x", &second, b"same-bytes");
+        let verdict = archives::verify(&core, data.path(), two.archive_to_verify.unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(verdict, Verdict::Merged { .. }), "{verdict:?}");
+
+        // One file left in downloads, the copy in the trash.
+        assert!(first.is_file());
+        assert!(!second.exists());
+        assert_eq!(
+            std::fs::read_dir(modlab_core::files::trash_dir(data.path()))
+                .unwrap()
+                .count(),
+            1
+        );
+        // Two ledger rows, both on the surviving file.
+        let rows = download::list(&core).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.path == first));
+        // Another version under the same name stays apart.
+        let third = unique_destination(dir.path(), "X.zip");
+        assert_eq!(
+            third,
+            dir.path().join("X (2).zip"),
+            "the name is free again"
+        );
+        let other = land(lo.id, "https://example.test/x2", &third, b"other-bytes");
+        archives::verify(&core, data.path(), other.archive_to_verify.unwrap()).unwrap();
+        assert!(first.is_file() && third.is_file());
     }
 }

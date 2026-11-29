@@ -36,6 +36,7 @@
 //! The Core never downloads anything itself: every row here was created by a
 //! client reporting a file the human's own click produced (WebView2).
 
+use crate::archives;
 use crate::transaction::Transaction;
 use crate::{Core, CoreError, Result};
 use serde::Serialize;
@@ -131,7 +132,20 @@ pub fn capture_with_origin(
             }
         }
     }
+    capture_unmerged_with_origin(core, url, file_name, path, size_bytes, origin)
+}
 
+/// [`capture_with_origin`] without the name-and-size reuse: always files a
+/// new row. For a client that has looked at the content and found the file
+/// is not the one a same-named capture holds.
+pub fn capture_unmerged_with_origin(
+    core: &Core,
+    url: &str,
+    file_name: &str,
+    path: &Path,
+    size_bytes: Option<i64>,
+    origin: Option<&DownloadOrigin>,
+) -> Result<CaptureOutcome> {
     let id = core.insert_download(
         url,
         file_name,
@@ -299,17 +313,18 @@ pub struct StartedDownload {
 /// What `complete` did to the in-progress row.
 #[derive(Debug)]
 pub struct FinishedDownload {
-    /// The ledger row that remains. On a dedup this is the capture that was
-    /// already on file, not the placeholder created at start.
+    /// The ledger row of this transfer. It stays this mod's own link (url,
+    /// file name), whatever the content turns out to be.
     pub download_id: i64,
     pub mod_id: i64,
     pub loadout_id: Option<i64>,
     pub file_name: String,
     pub display_name: String,
     pub archive_path: PathBuf,
-    /// A file the caller should delete: the bytes just written duplicate
-    /// `archive_path`. `None` when this transfer is the only copy.
-    pub redundant_path: Option<PathBuf>,
+    /// The archive whose content hash is still to compute (state `hashing`):
+    /// hand it to `archives::plan_verification`. `None` when there is
+    /// nothing to verify (no file on disk yet, a hash already known).
+    pub archive_to_verify: Option<i64>,
 }
 
 /// Page and host a client already had when the download started. The Core
@@ -510,10 +525,13 @@ fn download_still_downloading(core: &Core, download_id: i64) -> Result<bool> {
 /// recorded. A name the human already has on an archived row is not
 /// overwritten by that second call.
 ///
-/// When `size_bytes` matches a capture already on disk, the mod is pointed
-/// at that file, the placeholder ledger row is dropped, and the surviving
-/// capture is retargeted at this mod — the same bookkeeping `capture`'s
-/// dedup plus `attach_to_loadout` does for a transfer that was never begun.
+/// The mod keeps its own ledger row and its own archive row. Nothing is merged
+/// here, not on a same name and size either: the archive goes to `hashing`
+/// (the mod cannot be installed meanwhile) and `FinishedDownload::archive_to_verify`
+/// names it. The caller then runs `archives::plan_verification`,
+/// `compute_hash` (off the lock) and `finish_verification`, which is where a
+/// file identical to one already on file is sent to the trash and the rows are
+/// pointed at the existing archive.
 pub fn complete(
     core: &Core,
     download_id: i64,
@@ -547,7 +565,7 @@ pub fn complete(
                 file_name,
                 display_name: name,
                 archive_path: PathBuf::from(path),
-                redundant_path: None,
+                archive_to_verify: None,
             });
         }
         return Err(CoreError::Message(format!(
@@ -556,45 +574,22 @@ pub fn complete(
     }
 
     if let Some(size) = size_bytes {
-        if let Some((existing_id, existing_path)) =
-            core.find_download_by_name_and_size(&file_name, size)?
-        {
-            if existing_id != download_id {
-                let existing_buf = PathBuf::from(&existing_path);
-                let own_buf = PathBuf::from(&path);
-                if existing_buf.is_file() && !paths_equal(&existing_buf, &own_buf) {
-                    core.retarget_downloading_archive(mod_id, &existing_path)?;
-                    store_mod_size(core, mod_id, size_bytes)?;
-                    let display =
-                        promote_started(core, mod_id, &file_name, name_override, version)?;
-                    // The bytes we keep belong to the capture already on
-                    // file. The date follows that capture, not this transfer.
-                    core.copy_download_captured_at(existing_id, mod_id)?;
-                    if let Some(loadout_id) = loadout_id {
-                        core.set_download_target(existing_id, loadout_id, mod_id)?;
-                    }
-                    core.set_download_phase(existing_id, PHASE_ARCHIVED)?;
-                    core.delete_download(download_id)?;
-                    return Ok(FinishedDownload {
-                        download_id: existing_id,
-                        mod_id,
-                        loadout_id,
-                        file_name,
-                        display_name: display,
-                        archive_path: existing_buf,
-                        redundant_path: Some(own_buf),
-                    });
-                }
-            }
-        }
-    }
-
-    if let Some(size) = size_bytes {
         core.set_download_size(download_id, Some(size))?;
     }
     store_mod_size(core, mod_id, size_bytes)?;
     let display = promote_started(core, mod_id, &file_name, name_override, version)?;
     core.set_download_phase(download_id, PHASE_ARCHIVED)?;
+    // Same name and size prove nothing: whether this file duplicates another
+    // is decided by its content hash, computed after this call (the row waits
+    // in `hashing`, see `archives::plan_verification`).
+    let archive_to_verify = archives::settle_for_verification(
+        core,
+        download_id,
+        mod_id,
+        Path::new(&path),
+        &file_name,
+        size_bytes,
+    );
     Ok(FinishedDownload {
         download_id,
         mod_id,
@@ -602,7 +597,7 @@ pub fn complete(
         file_name,
         display_name: display,
         archive_path: PathBuf::from(path),
-        redundant_path: None,
+        archive_to_verify,
     })
 }
 
@@ -638,6 +633,69 @@ pub fn abandon(core: &Core, download_id: i64) -> Result<Option<i64>> {
     ));
     tx.commit()?;
     Ok(loadout_id)
+}
+
+/// A transfer `begin` filed at the click turned out to be a file the library
+/// already holds (`archives::decide_before_download`), and the client has
+/// cancelled it before any byte arrived. The placeholder mod is hidden (same
+/// soft delete as `abandon`, so it is recoverable) and its ledger row is
+/// dropped; the journal says why. Nothing is written to the disk, and a file
+/// the browser may have started is the caller's to move to the trash.
+/// `Ok(None)` when the row was not a transfer in progress.
+pub fn skip_started(core: &Core, download_id: i64, known_file: &str) -> Result<Option<i64>> {
+    let Some((_, _, _, loadout_id, Some(mod_id))) = core.select_download_binding(download_id)?
+    else {
+        return Ok(None);
+    };
+    let Some((name, status, _)) = core.select_mod_archive(mod_id)? else {
+        return Ok(None);
+    };
+    if status != crate::loadout::STATUS_DOWNLOADING {
+        return Ok(None);
+    }
+    let _ = core.set_download_phase(download_id, PHASE_FAILED);
+    core.soft_delete_mod(mod_id)?;
+    core.delete_download(download_id)?;
+    let mut tx = Transaction::new(core, "download.skipped");
+    tx.step(format!(
+        "« {name} » déjà connu ({known_file}) : transfert annulé avant de télécharger, rien n'a été écrit"
+    ));
+    tx.commit()?;
+    Ok(loadout_id)
+}
+
+/// A download that was cancelled because the library already holds the file:
+/// give `loadout_id` its own line for it, archived and disabled, on the
+/// existing archive. The ledger row keeps this click's url and file name and
+/// reads the existing file; nothing is copied. `recognized` is a display name
+/// and version the client's game adapter decided, as for
+/// `attach_recognized`. Journaled, with the name and size the choice rested on.
+pub fn reuse_known(
+    core: &Core,
+    loadout_id: i64,
+    known: &crate::archives::KnownArchive,
+    url: &str,
+    file_name: &str,
+    origin: Option<&DownloadOrigin>,
+    recognized: Option<(&str, Option<&str>)>,
+) -> Result<i64> {
+    let outcome =
+        capture_unmerged_with_origin(core, url, file_name, &known.path, Some(known.size), origin)?;
+    let download_id = outcome.id();
+    let mod_id = match recognized {
+        Some((name, version)) => {
+            attach_recognized(core, download_id, loadout_id, None, name, version)?
+        }
+        None => attach_to_loadout(core, download_id, loadout_id, None)?,
+    };
+    let mut tx = Transaction::new(core, "download.reused_known_archive");
+    tx.step(format!(
+        "« {file_name} » est déjà dans la bibliothèque (même nom, {} octets) : archive réutilisée, rien n'a été téléchargé ({})",
+        known.size,
+        known.path.display()
+    ));
+    tx.commit()?;
+    Ok(mod_id)
 }
 
 fn remember_origin(
@@ -881,21 +939,6 @@ fn copy_download_size(core: &Core, download_id: i64, mod_id: i64) -> Result<()> 
     store_mod_size(core, mod_id, core.select_download_size(download_id)?)
 }
 
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    path_key(a) == path_key(b)
-}
-
-fn path_key(path: &Path) -> String {
-    let mut s = path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    if let Some(rest) = s.strip_prefix("//?/") {
-        s = rest.to_string();
-    }
-    s
-}
-
 fn file_into(
     core: &Core,
     download_id: i64,
@@ -920,6 +963,14 @@ fn file_into(
         core.copy_download_captured_at(download_id, mod_id)?;
         note_origin_from_download(core, download_id, mod_id)?;
         core.set_download_phase(download_id, PHASE_ARCHIVED)?;
+        archives::settle(
+            core,
+            download_id,
+            mod_id,
+            Path::new(&path),
+            &file_name,
+            core.select_download_size(download_id).ok().flatten(),
+        );
         return Ok(mod_id);
     }
 
@@ -936,6 +987,9 @@ fn file_into(
     // cannot deploy anything, so enabling it would be a lie.
     core.insert_loadout_entry(loadout_id, mod_id, false, position)?;
     core.set_download_target(download_id, loadout_id, mod_id)?;
+    // The mod and its capture share one archive (a capture older than the
+    // archive list may not point at it yet).
+    archives::share_with_mod(core, download_id, mod_id);
     // The row did not exist when the file was captured. The date is the
     // capture's, not the moment the human files it into a loadout.
     core.copy_download_captured_at(download_id, mod_id)?;
@@ -1078,13 +1132,13 @@ pub fn archived_mod(core: &Core, mod_id: i64) -> Result<ArchivedMod> {
             "« {name} » n'est pas une archive en attente (statut : {status})"
         )));
     }
+    archives::ensure_not_verifying(core, mod_id, &name)?;
     let archive_path = archive_path.ok_or_else(|| {
         CoreError::Message(format!("« {name} » n'a pas d'archive source enregistrée"))
     })?;
-    Ok(ArchivedMod {
-        name,
-        archive_path: PathBuf::from(archive_path),
-    })
+    let archive_path = PathBuf::from(archive_path);
+    archives::ensure_file_usable(core, mod_id, &name, &archive_path)?;
+    Ok(ArchivedMod { name, archive_path })
 }
 
 /// Mark an archived mod as installed, now that `source_path` holds its
@@ -1381,11 +1435,15 @@ mod tests {
     fn installing_flips_the_status_and_repoints_the_source() {
         let core = Core::open_in_memory().unwrap();
         let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
+        // The archive has to be on disk now: a `missing` one is refused (AP3).
+        let downloads = tempfile::tempdir().unwrap();
+        let archive = downloads.path().join("lux.7z");
+        std::fs::write(&archive, b"lux").unwrap();
         let dl = capture(
             &core,
             "https://example.test/lux.7z",
             "lux.7z",
-            Path::new("F:/ModLab/downloads/lux.7z"),
+            &archive,
             None,
         )
         .unwrap()
@@ -1393,10 +1451,7 @@ mod tests {
         let mod_id = attach_to_loadout(&core, dl, lo.id, None).unwrap();
 
         let pending = archived_mod(&core, mod_id).unwrap();
-        assert_eq!(
-            pending.archive_path,
-            PathBuf::from("F:/ModLab/downloads/lux.7z")
-        );
+        assert_eq!(pending.archive_path, archive);
 
         mark_installed(&core, mod_id, Path::new("F:/ModLab/mods/lux")).unwrap();
 
@@ -1763,7 +1818,10 @@ mod tests {
 
         assert_eq!(finished.mod_id, started.mod_id);
         assert_eq!(finished.display_name, "lux");
-        assert!(finished.redundant_path.is_none());
+        assert!(
+            finished.archive_to_verify.is_none(),
+            "no file on disk: nothing to verify"
+        );
         let rows = loadout::entries(&core, lo.id).unwrap();
         assert_eq!(rows.len(), 1, "completion must not insert a second mod");
         assert_eq!(rows[0].mod_id, started.mod_id);
@@ -1961,11 +2019,19 @@ mod tests {
         assert_eq!(list(&core).unwrap().len(), 1);
     }
 
+    /// Was `completing_a_duplicate_reuses_the_existing_archive` (AP0), which
+    /// froze the name-and-size dedup: a file with the same name and size as a
+    /// capture on file was pointed at it and the placeholder row dropped. Now
+    /// nothing merges on name and size: the transfer keeps its own ledger row
+    /// and its own file, and waits in `hashing` for its hash. The capture on
+    /// file was never hashed (AP3 does that), so the hash proves nothing about
+    /// it and the two stay two archives.
     #[test]
-    fn completing_a_duplicate_reuses_the_existing_archive() {
+    fn completing_a_same_name_and_size_file_is_not_merged_on_that_alone() {
         let core = Core::open_in_memory().unwrap();
         let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
         let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
         let existing_path = dir.path().join("lux.7z");
         std::fs::write(&existing_path, b"seven-bytes").unwrap();
         let existing_id = capture(
@@ -1985,25 +2051,156 @@ mod tests {
 
         let finished = complete(&core, started.download_id, Some(11), None, None).unwrap();
 
-        assert_eq!(finished.download_id, existing_id);
+        assert_eq!(finished.download_id, started.download_id, "its own row");
         assert_eq!(finished.mod_id, started.mod_id);
-        assert_eq!(finished.redundant_path.as_deref(), Some(second.as_path()));
-        assert_eq!(finished.archive_path, existing_path);
+        assert_eq!(finished.archive_path, second);
+        let to_verify = finished.archive_to_verify.expect("waits for its hash");
+        let own = archives::for_mod(&core, started.mod_id).unwrap().unwrap();
+        assert_eq!(own.id, to_verify);
+        assert_eq!(own.state, archives::ArchiveState::Hashing);
+        assert_eq!(own.path, second);
+
+        // The hash says nothing against a file that was never hashed.
+        let verdict = archives::verify(&core, data.path(), to_verify)
+            .unwrap()
+            .unwrap();
+        assert_eq!(verdict, archives::Verdict::Registered);
+        assert!(existing_path.is_file() && second.is_file(), "nothing moved");
 
         let rows = loadout::entries(&core, lo.id).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, loadout::STATUS_ARCHIVED);
-        assert_eq!(
-            rows[0].archive_path.as_deref(),
-            Some(existing_path.as_path())
+        assert_eq!(rows[0].archive_path.as_deref(), Some(second.as_path()));
+        let all = list(&core).unwrap();
+        assert_eq!(all.len(), 2, "the placeholder ledger row is not dropped");
+        let own_row = all
+            .iter()
+            .find(|row| row.id == started.download_id)
+            .unwrap();
+        assert_eq!(own_row.mod_id, Some(started.mod_id));
+        assert_eq!(own_row.path, second);
+        let old_row = all.iter().find(|row| row.id == existing_id).unwrap();
+        assert_eq!(old_row.mod_id, None, "the older capture is left alone");
+        assert_eq!(old_row.path, existing_path);
+    }
+
+    /// Was `completing_a_duplicate_relinks_the_ledger_row_to_the_second_mod_only`
+    /// (AP0): the single ledger row was re-linked to the second mod and the
+    /// first mod lost its link. Now each mod keeps its own ledger row (its url,
+    /// its file name); once the hashes agree both rows point at one archive,
+    /// the copy is in the trash, and both mod rows read the surviving path.
+    /// (Two instances: in the same instance the second line is retired, see
+    /// `a_second_line_for_the_same_mod_in_one_instance_is_retired`.)
+    #[test]
+    fn two_mods_with_identical_files_each_keep_their_own_ledger_row() {
+        let core = Core::open_in_memory().unwrap();
+        let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
+        let lo2 = loadout::create(&core, "skyrimse", "Other").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let first_path = dir.path().join("lux.7z");
+        std::fs::write(&first_path, b"seven-bytes").unwrap();
+        let first = begin(
+            &core,
+            "https://example.test/first",
+            "lux.7z",
+            &first_path,
+            lo.id,
+        )
+        .unwrap();
+        let done = complete(&core, first.download_id, Some(11), None, None).unwrap();
+        let verdict = archives::verify(&core, data.path(), done.archive_to_verify.unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(verdict, archives::Verdict::Registered);
+
+        let second_path = dir.path().join("lux (2).7z");
+        std::fs::write(&second_path, b"seven-bytes").unwrap();
+        let second = begin(
+            &core,
+            "https://example.test/second",
+            "lux (2).7z",
+            &second_path,
+            lo2.id,
+        )
+        .unwrap();
+        let finished = complete(&core, second.download_id, Some(11), None, None).unwrap();
+        assert_eq!(finished.download_id, second.download_id);
+        let verdict = archives::verify(&core, data.path(), finished.archive_to_verify.unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(verdict, archives::Verdict::Merged { .. }),
+            "{verdict:?}"
         );
 
+        // Two ledger rows survive, one per mod, each with its own url.
         let all = list(&core).unwrap();
-        assert_eq!(all.len(), 1, "the placeholder ledger row is gone");
-        assert_eq!(all[0].id, existing_id);
-        assert_eq!(all[0].mod_id, Some(started.mod_id));
-        assert_eq!(all[0].loadout_id, Some(lo.id));
-        assert_eq!(all[0].path, existing_path);
+        assert_eq!(all.len(), 2);
+        let first_row = all
+            .iter()
+            .find(|row| row.mod_id == Some(first.mod_id))
+            .unwrap();
+        let second_row = all
+            .iter()
+            .find(|row| row.mod_id == Some(second.mod_id))
+            .unwrap();
+        assert_eq!(first_row.url, "https://example.test/first");
+        assert_eq!(second_row.url, "https://example.test/second");
+        assert_eq!(second_row.file_name, "lux (2).7z");
+        // Both read the file that was kept.
+        assert_eq!(first_row.path, first_path);
+        assert_eq!(second_row.path, first_path);
+
+        // Both mod rows read the kept file too, and share one archive.
+        let mut rows = loadout::entries(&core, lo.id).unwrap();
+        rows.extend(loadout::entries(&core, lo2.id).unwrap());
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|row| row.archive_path.as_deref() == Some(first_path.as_path())));
+        assert!(rows.iter().all(|row| row.source_path == first_path));
+        let a = archives::for_mod(&core, first.mod_id).unwrap().unwrap();
+        let b = archives::for_mod(&core, second.mod_id).unwrap().unwrap();
+        assert_eq!(a.id, b.id);
+
+        // The copy is in the trash, not deleted.
+        assert!(first_path.is_file());
+        assert!(!second_path.exists());
+        let trashed: Vec<_> = std::fs::read_dir(crate::files::trash_dir(data.path()))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(trashed.len(), 1);
+        assert!(trashed[0].to_string_lossy().ends_with("-lux (2).7z"));
+        assert_eq!(std::fs::read(&trashed[0]).unwrap(), b"seven-bytes");
+    }
+
+    /// Characterization (AP0): removing a mod hides the row but leaves the
+    /// archive and the extracted `mods/<id>` folder on disk (what
+    /// `delete_mod` does for Skyrim). Current behavior, to change in C2.
+    #[test]
+    fn removing_a_mod_leaves_its_archive_and_extracted_folder_on_disk() {
+        let core = Core::open_in_memory().unwrap();
+        let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        let archive = data_root.path().join("downloads").join("lux.7z");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, b"seven-bytes").unwrap();
+        let started = begin(&core, "https://example.test/x", "lux.7z", &archive, lo.id).unwrap();
+        complete(&core, started.download_id, Some(11), None, None).unwrap();
+        let extracted = crate::install::mod_dir(data_root.path(), started.mod_id);
+        std::fs::create_dir_all(&extracted).unwrap();
+        std::fs::write(extracted.join("lux.esp"), b"plugin").unwrap();
+        mark_installed(&core, started.mod_id, &extracted).unwrap();
+
+        remove(&core, started.mod_id).unwrap();
+
+        assert!(loadout::entries(&core, lo.id).unwrap().is_empty());
+        // Current behavior, to change in C2: nothing is removed from disk.
+        assert!(archive.is_file(), "the archive stays on disk");
+        assert!(extracted.join("lux.esp").is_file(), "mods/<id> stays too");
+        assert_eq!(list(&core).unwrap().len(), 1, "the ledger row stays");
     }
 
     #[test]
@@ -2328,8 +2525,12 @@ mod tests {
         assert_eq!(mod_id, loadout::entries(&core, lo.id).unwrap()[0].mod_id);
     }
 
+    /// Was `a_capture_attached_later_replaces_the_download_date` (it relied on
+    /// the name-and-size dedup of `complete`, which took the date of the
+    /// capture it merged into). Nothing merges at `complete` any more: the
+    /// transfer is its own row and keeps the date stamped when it started.
     #[test]
-    fn a_capture_attached_later_replaces_the_download_date() {
+    fn a_transfer_keeps_its_own_download_date_next_to_a_same_named_capture() {
         let core = Core::open_in_memory().unwrap();
         let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -2363,8 +2564,8 @@ mod tests {
             loadout::entries(&core, lo.id).unwrap()[0]
                 .downloaded_at
                 .as_deref(),
-            Some("2019-04-01T00:00:00.000Z"),
-            "the capture we keep replaces the date stamped at the start"
+            Some(started_at.as_str()),
+            "the date stamped at the start stays: the old capture is not this mod's"
         );
     }
 }

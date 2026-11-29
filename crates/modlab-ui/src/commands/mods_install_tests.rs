@@ -190,6 +190,13 @@ fn write_zip(path: &Path, entries: &[(&str, &str)]) {
     zip.finish().unwrap();
 }
 
+/// A download that stands in for a real one: a whole zip (a jar is a zip) with
+/// one small entry. The install checks that an archive is whole before it
+/// reads it, so a file of arbitrary bytes would be refused as cut.
+fn write_placeholder(path: &Path) {
+    write_zip(path, &[("placeholder.txt", "x")]);
+}
+
 fn write_tree(root: &Path, files: &[(&str, &str)]) {
     for (name, body) in files {
         let path = root.join(name);
@@ -204,9 +211,7 @@ fn write_tree(root: &Path, files: &[(&str, &str)]) {
 fn t4_a_failed_file_commit_sends_the_placed_files_to_the_trash_and_the_row_goes_back() {
     let env = env();
     let loadout_id = env.minecraft();
-    let mod_id = env.archived(loadout_id, "sodium.jar", |path| {
-        fs::write(path, b"fake jar").unwrap()
-    });
+    let mod_id = env.archived(loadout_id, "sodium.jar", |path| write_placeholder(path));
     let content_root = env.root().join("downloads").join("sodium.jar");
     let (job, prepared) = env
         .prepare(mod_id, loadout_id, &content_root, &[], false)
@@ -241,9 +246,7 @@ fn t4_a_failed_file_commit_sends_the_placed_files_to_the_trash_and_the_row_goes_
 fn t4_a_row_that_is_no_longer_archived_drops_the_prepared_files() {
     let env = env();
     let loadout_id = env.minecraft();
-    let mod_id = env.archived(loadout_id, "lithium.jar", |path| {
-        fs::write(path, b"fake jar").unwrap()
-    });
+    let mod_id = env.archived(loadout_id, "lithium.jar", |path| write_placeholder(path));
     let content_root = env.root().join("downloads").join("lithium.jar");
     let (job, prepared) = env
         .prepare(mod_id, loadout_id, &content_root, &[], false)
@@ -269,9 +272,7 @@ fn t4_a_row_that_is_no_longer_archived_drops_the_prepared_files() {
 fn t4_a_jar_install_lands_in_mods_and_the_stage_is_cleared() {
     let env = env();
     let loadout_id = env.minecraft();
-    let mod_id = env.archived(loadout_id, "iris.jar", |path| {
-        fs::write(path, b"fake jar").unwrap()
-    });
+    let mod_id = env.archived(loadout_id, "iris.jar", |path| write_placeholder(path));
     let content_root = env.root().join("downloads").join("iris.jar");
 
     env.install(mod_id, loadout_id, &content_root, &[], false)
@@ -308,9 +309,7 @@ const FOMOD_XML: &str = r#"<config>
 
 fn fomod_mod(env: &Env, xml: &str) -> (i64, i64, PathBuf) {
     let loadout_id = env.skyrim();
-    let mod_id = env.archived(loadout_id, "fomod.zip", |path| {
-        fs::write(path, b"zip").unwrap()
-    });
+    let mod_id = env.archived(loadout_id, "fomod.zip", |path| write_placeholder(path));
     let content = env.staging(mod_id);
     write_tree(
         &content,
@@ -473,9 +472,7 @@ fn t7_minecraft_archive_shapes_are_told_apart() {
     let env = env();
     let loadout_id = env.minecraft();
 
-    let jar_id = env.archived(loadout_id, "sodium.jar", |path| {
-        fs::write(path, b"jar").unwrap()
-    });
+    let jar_id = env.archived(loadout_id, "sodium.jar", |path| write_placeholder(path));
     let jar = env.inspect(jar_id).unwrap();
     assert_eq!(jar.shape, "jar");
     assert!(jar.refusal.is_none());
@@ -575,9 +572,7 @@ fn a_failed_install_leaves_no_partial_mod_and_a_good_one_uninstalls_to_the_trash
     let loadout_id = env.skyrim();
     let game = env.root().join("fake-skyrim").join("data_dir");
     fs::write(game.join("Skyrim.esm"), b"VANILLA").unwrap();
-    let mod_id = env.archived(loadout_id, "mod.zip", |path| {
-        fs::write(path, b"archive").unwrap()
-    });
+    let mod_id = env.archived(loadout_id, "mod.zip", |path| write_placeholder(path));
     let content = env.staging(mod_id);
     write_tree(&content, &[("meshes/a.nif", "mesh")]);
 
@@ -617,9 +612,7 @@ fn t8_a_content_root_outside_this_mods_stage_is_refused() {
     let env = env();
     let (loadout_id, mod_id, content) = fomod_mod(&env, FOMOD_XML);
     // Another mod's stage, with a perfectly valid FOMOD in it.
-    let other_id = env.archived(loadout_id, "other.zip", |path| {
-        fs::write(path, b"zip").unwrap()
-    });
+    let other_id = env.archived(loadout_id, "other.zip", |path| write_placeholder(path));
     let other = env.staging(other_id);
     write_tree(
         &other,

@@ -146,6 +146,30 @@ export type ModRow = {
    * `null` when it could not be recovered.
    */
   downloadedAt: string | null;
+  /**
+   * True while the Core computes the content hash of the mod's archive (a
+   * few seconds after the download lands). The État cell says « Vérification »
+   * and the archive cannot be installed until it is over.
+   */
+  verifying: boolean;
+  /**
+   * What is wrong with the archive of an archived line, `null` when nothing is.
+   * `incomplete`: the file is cut or unreadable (État « À retélécharger »).
+   * `missing`: the file is not there (État « Fichier introuvable »). Neither
+   * can be installed.
+   */
+  archiveProblem: "incomplete" | "missing" | null;
+  /**
+   * The page the line belongs to. The Mods table only ever receives `mods`;
+   * lines the game filed under Packs (`packs`) come from `getMinecraftPacks`.
+   */
+  page: "mods" | "packs";
+  /**
+   * An archived line the game could not sort by its content (unknown, mixed,
+   * unreadable, cut list, `.rar`). It stays here, not installed, and the État
+   * cell says « Non classé automatiquement ». A plain mod never has it.
+   */
+  unclassified: boolean;
 };
 
 /** One entry of a game's fixed category list. The shell asks the Core for it. */
@@ -945,6 +969,78 @@ export async function onDownloadCaptured(
   return unlisten;
 }
 
+/**
+ * Fires once the Core knows the content hash of a finished download.
+ * `outcome`: `registered` (first file with this content), `merged` (an
+ * identical archive was already on file: the copy went to the internal trash
+ * and the mod uses that archive), `replaced` (the known archive had lost its
+ * file and this one took its place), `unverified` (no hash; the row is usable).
+ */
+export type DownloadVerified = {
+  downloadId: number;
+  modId: number;
+  loadoutId: number | null;
+  fileName: string;
+  outcome: "registered" | "merged" | "replaced" | "unverified";
+  path: string;
+  /**
+   * Set when this download's line duplicated a mod the instance already had:
+   * the line was hidden (recoverable) and the existing one did not change.
+   */
+  message: string | null;
+};
+
+/**
+ * Fires when a click was answered without downloading: the Core already holds
+ * the file (same name and size). `already_in_instance`: nothing was added.
+ * `reused`: a line was added to this instance on the existing archive.
+ * `downloadId` is the id `download://started` announced, now gone.
+ */
+export type DownloadSkipped = {
+  downloadId: number;
+  modId: number | null;
+  loadoutId: number;
+  fileName: string;
+  kind: "already_in_instance" | "reused";
+  message: string;
+};
+
+/** Returns an unsubscribe function; a no-op outside Tauri. */
+export async function onDownloadSkipped(
+  handler: (event: DownloadSkipped) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<DownloadSkipped>("download://skipped", (e) =>
+    handler(e.payload),
+  );
+  return unlisten;
+}
+
+/**
+ * Fires when the Core's background pass over the archives already on disk
+ * (content hash, duplicates, cut or missing files) changed something, or
+ * stopped after doing so. The Mods table is read again; nothing is shown.
+ */
+export async function onArchivesReconciled(handler: () => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen("archives://reconciled", () => handler());
+  return unlisten;
+}
+
+/** Returns an unsubscribe function; a no-op outside Tauri. */
+export async function onDownloadVerified(
+  handler: (event: DownloadVerified) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<DownloadVerified>("download://verified", (e) =>
+    handler(e.payload),
+  );
+  return unlisten;
+}
+
 /** Live byte count. Not stored: the shell forgets it when the transfer ends. */
 export type DownloadProgress = {
   downloadId: number | null;
@@ -1162,6 +1258,61 @@ export type MinecraftContent = {
    */
   serversDatPresent: boolean;
 };
+
+/**
+ * One line of the Packs page: a downloaded pack ModLab knows and/or a file
+ * found in `resourcepacks/` or `shaderpacks/`, one line per file. `kind` is
+ * `null` for a pack not installed yet. `modId` is `null` for a file put in the
+ * folder by hand (nothing to uninstall: it is not ModLab's).
+ */
+export type PackLine = {
+  name: string;
+  kind: "resource" | "shader" | null;
+  modId: number | null;
+  installed: boolean;
+};
+
+export async function getMinecraftPacks(): Promise<PackLine[]> {
+  if (!isTauri()) {
+    return [
+      { name: "Faithful 32x.zip", kind: "resource", modId: null, installed: true },
+      { name: "Complementary", kind: "shader", modId: 9, installed: true },
+      { name: "Vanilla Tweaks", kind: null, modId: 12, installed: false },
+    ];
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<PackLine[]>("minecraft_packs", {});
+}
+
+/** « Installer » on a pack line: the same reversible cycle as the automatic install. */
+export async function installPack(modId: number, loadoutId: number): Promise<void> {
+  if (!isTauri()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke<void>("install_pack", { modId, loadoutId });
+}
+
+/**
+ * Fires once a finished download was sorted by its content. `installed`: a
+ * pack, installed by itself (the shell offers « Désinstaller »). `failed`: a
+ * pack whose automatic install did not work, still in Mods. `unclassified`:
+ * the game could not tell, still in Mods. `mods`: a plain mod, nothing to say.
+ */
+export type DownloadPlaced = {
+  modId: number;
+  loadoutId: number;
+  fileName: string;
+  outcome: "installed" | "failed" | "unclassified" | "mods";
+  message: string | null;
+};
+
+export async function onDownloadPlaced(
+  handler: (event: DownloadPlaced) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<DownloadPlaced>("download://placed", (e) => handler(e.payload));
+  return unlisten;
+}
 
 export async function getMinecraftContent(): Promise<MinecraftContent> {
   if (!isTauri()) return previewMinecraftContent();
@@ -2240,6 +2391,10 @@ function mockSnapshot(): ShellSnapshot {
       sizeBytes: sizes[i] ?? null,
       installedAt: installedAt[i] ?? null,
       downloadedAt: downloadedAt[i] ?? null,
+      verifying: false,
+      archiveProblem: null,
+      page: "mods" as const,
+      unclassified: false,
     })),
     selectedLoadoutId: 1,
     usvfsDll: null,

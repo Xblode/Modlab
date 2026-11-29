@@ -60,7 +60,11 @@ const REORDER_SORTED = "Revenir à l'ordre de priorité pour réordonner";
 const MOD_STATE_ORDER = [
   "installing",
   "downloading",
+  "verifying",
+  "redownload",
+  "lost",
   "archived",
+  "unclassified",
   "dependency",
   "conflict",
   "installed",
@@ -71,7 +75,11 @@ type ModStateKind = (typeof MOD_STATE_ORDER)[number];
 const MOD_STATE_LABEL: Record<ModStateKind, string> = {
   installing: "Installation",
   downloading: "Téléchargement",
+  verifying: "Vérification",
+  redownload: "À retélécharger",
+  lost: "Fichier introuvable",
   archived: "Archive",
+  unclassified: "Non classé",
   dependency: "Dépendance",
   conflict: "Conflit",
   installed: "Installé",
@@ -104,7 +112,13 @@ function modStateKind(
 ): ModStateKind {
   if (installing) return "installing";
   if (row.status === "downloading") return "downloading";
-  if (row.status === "archived") return "archived";
+  if (row.status === "archived") {
+    if (row.verifying) return "verifying";
+    if (row.archiveProblem === "incomplete") return "redownload";
+    if (row.archiveProblem === "missing") return "lost";
+    if (row.unclassified) return "unclassified";
+    return "archived";
+  }
   if (problems.length > 0) return "dependency";
   if (conflicts && (conflicts.wins > 0 || conflicts.loses > 0)) return "conflict";
   return "installed";
@@ -692,11 +706,23 @@ export function ModTable({
                   // ticking it could not deploy a single file.
                   <IconButton
                     name="box"
-                    title={installing ? "Installation en cours" : "Installer l’archive"}
-                    disabled={installing}
+                    title={
+                      installing
+                        ? "Installation en cours"
+                        : m.verifying
+                          ? "Vérification en cours : installation indisponible"
+                          : m.archiveProblem === "incomplete"
+                            ? "Archive incomplète : à retélécharger, installation indisponible"
+                            : m.archiveProblem === "missing"
+                              ? "Fichier introuvable : installation indisponible"
+                              : "Installer l’archive"
+                    }
+                    disabled={installing || m.verifying || m.archiveProblem != null}
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (!installing) onInstallArchived(m);
+                      if (!installing && !m.verifying && m.archiveProblem == null) {
+                        onInstallArchived(m);
+                      }
                     }}
                   />
                 ) : (
@@ -799,6 +825,41 @@ export function ModTable({
                   >
                     <Ico name="download" />
                     {downloadPct}
+                  </Badge>
+                ) : kind === "verifying" ? (
+                  // État is icon-only (label in the tip), like the other badges.
+                  <Badge
+                    tone="downloading"
+                    data-tip="Vérification : le contenu du fichier est contrôlé"
+                    aria-label="Vérification"
+                  >
+                    <Ico name="shield" />
+                  </Badge>
+                ) : kind === "redownload" ? (
+                  <Badge
+                    tone="upd"
+                    data-tip="À retélécharger : l’archive est coupée ou illisible, elle est gardée"
+                    aria-label="À retélécharger"
+                  >
+                    <Ico name="refresh" />
+                  </Badge>
+                ) : kind === "lost" ? (
+                  <Badge
+                    tone="bad"
+                    data-tip={`Fichier introuvable : ${m.archivePath ?? "l’archive n’est plus à sa place"}`}
+                    aria-label="Fichier introuvable"
+                  >
+                    <Ico name="alert" />
+                  </Badge>
+                ) : kind === "unclassified" ? (
+                  // The game could not sort this file by its content: it stays
+                  // here, not installed. Icon only, the sentence is the tip.
+                  <Badge
+                    tone="archived"
+                    data-tip="Non classé automatiquement : le contenu n’est ni un mod ni un pack reconnu, rien n’a été installé"
+                    aria-label="Non classé automatiquement"
+                  >
+                    <Ico name="info" />
                   </Badge>
                 ) : kind === "archived" ? (
                   <Badge

@@ -10,7 +10,6 @@ import {
   IconButton,
   PopoverMenu,
   PopoverMenuEntries,
-  SearchInput,
   SideEmpty,
   SideRow,
   type PopoverMenuEntry,
@@ -27,7 +26,6 @@ import { SidebarRail } from "./SidebarRail";
 
 export type SideAct =
   | "explorer"
-  | "search"
   | "history"
   | "tools"
   | "settings"
@@ -69,6 +67,8 @@ type Props = {
   onAddGame: () => void;
   onPlay: () => void;
   onShare: () => void;
+  /** Opens the global command palette (same entry as Ctrl+K). */
+  onSearch: () => void;
   onRenameLoadout: (name: string) => void;
   onSetLoadoutChannel: (channel: Channel) => void;
   /** Still accepted so the shell can pass them (Ctrl+S, the transactions
@@ -83,8 +83,6 @@ type Props = {
   onDeleteLoadout: (loadoutId: number) => void;
   onRestoreLoadout: (loadoutId: number, name: string) => Promise<void>;
 
-  query: string;
-  onQueryChange: (value: string) => void;
 
   onOpenTransactions: () => void;
 
@@ -142,6 +140,7 @@ export function Sidebar({
   onAddGame,
   onPlay,
   onShare,
+  onSearch,
   onRenameLoadout,
   onSetLoadoutChannel,
   onCreateLoadout,
@@ -149,8 +148,6 @@ export function Sidebar({
   onSetLoadoutChannelById,
   onDeleteLoadout,
   onRestoreLoadout,
-  query,
-  onQueryChange,
   onOpenTransactions,
   settingsMenu,
   onSettingsMenu,
@@ -230,6 +227,7 @@ export function Sidebar({
           running={running}
           onPlay={onPlay}
           onShare={onShare}
+          onSearch={onSearch}
           onRename={onRenameLoadout}
           onSetChannel={onSetLoadoutChannel}
           notice={launchNotice}
@@ -287,15 +285,6 @@ export function Sidebar({
             }}
             runningLoadoutId={runningLoadoutId}
           />
-        ) : act === "search" ? (
-          <div style={{ padding: "8px 8px 6px" }}>
-            <SearchInput
-              compact
-              value={query}
-              onChange={onQueryChange}
-              placeholder="Filtrer les mods"
-            />
-          </div>
         ) : act === "history" ? (
           <>
             {!activeLoadout ? (

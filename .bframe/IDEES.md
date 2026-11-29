@@ -56,6 +56,10 @@ Une ligne datée par idée, sous son sujet. Une idée n'est pas une décision. L
 - 2026-11-28 : Les mêmes mots pour tous les jeux : Installer, Activer/Désactiver, Désinstaller (retour à l'archive), Supprimer (le mod et son archive). Pour Minecraft, « Installer » met le fichier dans l'instance, sans extraction.
 - 2026-09-14 : Page mod façon README GitHub : image Nexus, description, changelog, mes notes, mes choix FOMOD. (P1)
 
+## Installation du logiciel
+
+- 2026-11-29 : Pas d'emplacement fixe (`F:\ModLab`) codé en dur pour les données : c'est l'utilisateur qui choisit où installer ModLab. → Décidé le 2026-11-29 (logiciel et données séparés, dossier de données choisi au premier lancement), au lot D.
+
 ## Métadonnées
 
 - 2026-11-25 : Métadonnées via l'API officielle Nexus, en option dans Réglages avec une clé personnelle de l'utilisateur, désactivée sans clé ; interrogée seulement pour les mods déjà téléchargés, sans téléchargement automatique. Remplit nom, version, catégorie, auteur. Reportée par l'utilisateur : local d'abord. Même principe possible plus tard pour CurseForge (clé) et Modrinth (API publique).

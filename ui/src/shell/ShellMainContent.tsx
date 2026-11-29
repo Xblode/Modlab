@@ -161,7 +161,7 @@ function pageForTab(props: ShellMainContentProps): ReactNode {
     case "sante":
       return <SantePage />;
     case "packs":
-      return <PacksPage />;
+      return <PacksPage loadoutId={activeLoadout?.id ?? null} />;
     case "worlds":
       return <WorldsPage />;
     case "servers":

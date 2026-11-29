@@ -57,7 +57,6 @@ export function useModsSpace(params: UseModsSpaceParams) {
   } = params;
 
   const [selectedMod, setSelectedMod] = useState<number | null>(null);
-  const [query, setQuery] = useState("");
   /** Sidebar category filter (catalog id). Null = no category filter. */
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
   const [fomodTarget, setFomodTarget] = useState<{
@@ -106,18 +105,8 @@ export function useModsSpace(params: UseModsSpaceParams) {
   const { dependencyByMod } = useDependencies(activeLoadout, entries);
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return entries.filter((e) => {
-      if (activeCategory && e.category !== activeCategory) return false;
-      if (!q) return true;
-      const label = catalog.find((item) => item.id === e.category)?.label.toLowerCase() ?? "";
-      return (
-        e.name.toLowerCase().includes(q) ||
-        e.category?.toLowerCase().includes(q) ||
-        label.includes(q)
-      );
-    });
-  }, [entries, query, catalog, activeCategory]);
+    return entries.filter((e) => !activeCategory || e.category === activeCategory);
+  }, [entries, activeCategory]);
 
   const categoryCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -170,6 +159,20 @@ export function useModsSpace(params: UseModsSpaceParams) {
 
   async function installArchived(row: ModRow) {
     if (!activeLoadout) return;
+    if (row.verifying) {
+      // The Core refuses too; this only spares the round trip.
+      setToast(`« ${row.name} » est en cours de vérification : attends un instant.`);
+      return;
+    }
+    if (row.archiveProblem) {
+      // The Core refuses too; this only spares the round trip.
+      setToast(
+        row.archiveProblem === "incomplete"
+          ? `L'archive de « ${row.name} » est incomplète ou abîmée : retélécharge-la.`
+          : `Le fichier de « ${row.name} » est introuvable.`,
+      );
+      return;
+    }
     if (installingIdsRef.current.has(row.modId)) return;
     markInstalling(row.modId, true);
     let keepMarked = false;
@@ -317,8 +320,6 @@ export function useModsSpace(params: UseModsSpaceParams) {
   return {
     selectedMod,
     setSelectedMod,
-    query,
-    setQuery,
     filtered,
     categoryCounts,
     activeCategory,

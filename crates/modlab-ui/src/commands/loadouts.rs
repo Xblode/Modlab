@@ -374,6 +374,7 @@ pub struct MinecraftSyncResultDto {
 /// `source_host = manual`.
 #[tauri::command]
 pub(crate) fn import_manual_mod(
+    app: tauri::AppHandle,
     state: State<AppState>,
     loadout_id: i64,
     path: String,
@@ -390,8 +391,11 @@ pub(crate) fn import_manual_mod(
         .map(|row| row.game_id)
         .ok_or_else(|| "Instance introuvable.".to_string())?;
 
+    // Archives filed by this call (not jars, which are installed at once): each
+    // is sorted by its content afterwards, like a download.
+    let mut filed = Vec::new();
     let added = if game_id == MinecraftAdapter.id() {
-        import_manual_minecraft(&core, &state.data_root, loadout_id, &path)?
+        import_manual_minecraft(&core, &state.data_root, loadout_id, &path, &mut filed)?
     } else if game_id == SkyrimAdapter.id() || game_id.starts_with("skyrim") {
         import_manual_skyrim(&core, loadout_id, &path)?
     } else {
@@ -399,10 +403,19 @@ pub(crate) fn import_manual_mod(
             "L'ajout manuel n'est pas encore branché pour « {game_id} »."
         ));
     };
-    Ok(ImportManualResultDto {
-        added,
-        entries: entries_dto(&core, loadout_id)?,
-    })
+    let entries = entries_dto(&core, loadout_id)?;
+    drop(core);
+    if !filed.is_empty() {
+        std::thread::spawn(move || {
+            let Some(state) = app.try_state::<AppState>() else {
+                return;
+            };
+            for mod_id in filed {
+                crate::pack_install::settle(&app, &state, mod_id, loadout_id);
+            }
+        });
+    }
+    Ok(ImportManualResultDto { added, entries })
 }
 
 #[derive(Serialize)]
@@ -412,16 +425,23 @@ pub struct ImportManualResultDto {
     pub entries: Vec<ModRowDto>,
 }
 
-fn import_manual_minecraft(
+pub(crate) fn import_manual_minecraft(
     core: &Core,
     data_root: &Path,
     loadout_id: i64,
     path: &Path,
+    filed: &mut Vec<i64>,
 ) -> Result<usize, String> {
     let target = crate::paths::install_target_for_loadout(core, data_root, loadout_id)?
         .ok_or_else(|| "Cette instance n'a pas de dossier mods/.".to_string())?;
     let mut added = 0;
-    if path.is_file() {
+    if path.is_file() && !is_jar_file(path) {
+        // Not a jar: filed as an archive (like a download). The game sorts it
+        // by its content; a pack is installed by itself, anything else waits
+        // in Mods for « Installer ».
+        filed.push(file_as_archive(core, loadout_id, path)?);
+        added += 1;
+    } else if path.is_file() {
         let under_mods = path
             .parent()
             .is_some_and(|parent| same_dir(parent, &target.mods_dir));
@@ -483,29 +503,42 @@ fn import_manual_skyrim(core: &Core, loadout_id: i64, path: &Path) -> Result<usi
         return Ok(1);
     }
     if path.is_file() {
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| "fichier sans nom".to_string())?;
-        let size = std::fs::metadata(path).ok().map(|m| m.len() as i64);
-        let origin = download::DownloadOrigin {
-            source_host: loadout::SOURCE_HOST_MANUAL.to_string(),
-            page_url: None,
-        };
-        let outcome = download::capture_with_origin(
-            core,
-            "manual://local",
-            &file_name,
-            path,
-            size,
-            Some(&origin),
-        )
-        .map_err(|e| e.to_string())?;
-        download::attach_to_loadout(core, outcome.id(), loadout_id, None)
-            .map_err(|e| e.to_string())?;
+        file_as_archive(core, loadout_id, path)?;
         return Ok(1);
     }
     Err(format!("chemin introuvable : {}", path.display()))
+}
+
+fn is_jar_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    name.ends_with(".jar") || name.ends_with(".jar.disabled")
+}
+
+/// File a local archive into the loadout as an archived line (`source_host =
+/// manual`), the same way for every game. Returns the new mod id.
+fn file_as_archive(core: &Core, loadout_id: i64, path: &Path) -> Result<i64, String> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| "fichier sans nom".to_string())?;
+    let size = std::fs::metadata(path).ok().map(|m| m.len() as i64);
+    let origin = download::DownloadOrigin {
+        source_host: loadout::SOURCE_HOST_MANUAL.to_string(),
+        page_url: None,
+    };
+    let outcome = download::capture_with_origin(
+        core,
+        "manual://local",
+        &file_name,
+        path,
+        size,
+        Some(&origin),
+    )
+    .map_err(|e| e.to_string())?;
+    download::attach_to_loadout(core, outcome.id(), loadout_id, None).map_err(|e| e.to_string())
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -552,6 +585,57 @@ pub(crate) fn minecraft_content(
     Ok(root
         .map(|root| modlab_game_minecraft::content::list_content(&root))
         .unwrap_or_default())
+}
+
+/// The Packs page: the lines the game filed under Packs (downloaded packs,
+/// installed or waiting for « Installer ») merged with the files found in the
+/// instance's `resourcepacks/` and `shaderpacks/`, one line per file. A
+/// branch of a game without the Packs page gets nothing.
+#[tauri::command]
+pub(crate) fn minecraft_packs(
+    state: State<AppState>,
+) -> Result<Vec<modlab_game_minecraft::content::PackLine>, String> {
+    let loadout_id = state
+        .active_loadout
+        .lock()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(0);
+    let core = state.core.lock().map_err(|e| e.to_string())?;
+    if !super::mods::has_page(
+        &core,
+        loadout_id,
+        modlab_core::game_adapter::GameSection::Packs,
+    )? {
+        return Ok(Vec::new());
+    }
+    let root = loadout::list(&core)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|branch| branch.id == loadout_id)
+        .and_then(|branch| {
+            modlab_core::instance_root::effective_instance_root(&core, branch.instance_id)
+        });
+    let rows = modlab_core::mod_table::pack_rows(&core, registry(), loadout_id)
+        .map_err(|e| e.to_string())?;
+    Ok(match root {
+        Some(root) => modlab_game_minecraft::content::list_packs(&root, &rows),
+        None => Vec::new(),
+    })
+}
+
+/// « Installer » on a line of the Packs page: the same cycle as an automatic
+/// install (inspect, prepare, commit), reversible with Désinstaller.
+#[tauri::command]
+pub(crate) async fn install_pack(
+    app: tauri::AppHandle,
+    mod_id: i64,
+    loadout_id: i64,
+) -> Result<(), String> {
+    off_ui(move || {
+        let state = app.state::<AppState>();
+        crate::pack_install::install_pack(&state, mod_id, loadout_id)
+    })
+    .await
 }
 
 /// The journal the transactions panel lists — what happened, when, and the

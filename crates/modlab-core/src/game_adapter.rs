@@ -970,6 +970,17 @@ pub trait GameAdapter: Send + Sync {
         rows.to_vec()
     }
 
+    /// Which page a downloaded archive belongs to, from the names of the files
+    /// inside it (never from its extension). `Some(GameSection::Packs)` is a
+    /// recognised pack the Core installs by itself; `Some(GameSection::Mods)` is a
+    /// plain mod; `None` is "no confident answer" (unknown, mixed, empty). The Core
+    /// only ever sees the page, never what made the game choose it. The list may
+    /// be cut (very large archive): the Core then trusts `Some(Mods)` only. The
+    /// default is `None`, so a game with no such page changes nothing.
+    fn download_page(&self, _entry_names: &[String]) -> Option<GameSection> {
+        None
+    }
+
     /// Unpack and classify an archive. The default refuses: a game with no
     /// installer stays quiet instead of guessing a layout.
     fn stage_archive(

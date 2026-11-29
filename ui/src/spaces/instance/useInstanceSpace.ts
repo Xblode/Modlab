@@ -244,10 +244,10 @@ export function useInstanceSpace(params: UseInstanceSpaceParams) {
     const gameId = activeGame?.id ?? activeLoadout.gameId;
     const minecraft = gameId === "minecraft";
     try {
-      // Minecraft: pick a jar to copy in, or cancel to only register jars
+      // Minecraft: pick a jar to copy in (or a zip: a pack is sorted and installed by itself), or cancel to only register jars
       // already dropped in mods/. Skyrim: pick a mod folder (MO2-shaped).
       const picked = minecraft
-        ? await pickManualModPath("file", [{ name: "Mods Minecraft", extensions: ["jar"] }])
+        ? await pickManualModPath("file", [{ name: "Mods et packs Minecraft", extensions: ["jar", "zip"] }])
         : await pickManualModPath("dir");
       if (!picked && !minecraft) return;
       setToast(minecraft ? "Import…" : "Import du dossier…");

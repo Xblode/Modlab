@@ -124,8 +124,16 @@ const ENTRY_NAME_CAP: usize = 4_000;
 /// cap stopped the walk early.
 #[must_use]
 pub fn list_entry_names(path: &Path) -> (Vec<String>, bool) {
+    list_entry_names_up_to(path, ENTRY_NAME_CAP)
+}
+
+/// [`list_entry_names`] with the caller's own cap, for a decision that must
+/// see the whole list of a big archive (a texture pack easily holds more than
+/// [`ENTRY_NAME_CAP`] files). Only names are kept, never bytes.
+#[must_use]
+pub fn list_entry_names_up_to(path: &Path, cap: usize) -> (Vec<String>, bool) {
     if path.is_dir() {
-        return list_dir_names(path, ENTRY_NAME_CAP);
+        return list_dir_names(path, cap);
     }
     if !path.is_file() {
         return (Vec::new(), false);
@@ -136,8 +144,8 @@ pub fn list_entry_names(path: &Path) -> (Vec<String>, bool) {
         .unwrap_or_default()
         .to_ascii_lowercase();
     match ext.as_str() {
-        "zip" | "jar" => list_zip_names(path, ENTRY_NAME_CAP),
-        "7z" => list_7z_names(path, ENTRY_NAME_CAP),
+        "zip" | "jar" => list_zip_names(path, cap),
+        "7z" => list_7z_names(path, cap),
         _ => (Vec::new(), false),
     }
 }
@@ -265,23 +273,134 @@ pub fn extract_with_progress(
 /// Shown instead of the raw library error when the archive ends too early.
 const TRUNCATED_MESSAGE: &str = "L'archive semble incomplète ou abîmée. Retélécharge-la.";
 
-/// Refuse an archive that is smaller on disk than the size recorded when it
-/// was downloaded. `None` (size never known) accepts anything.
-pub fn ensure_complete(archive_path: &Path, recorded_size: Option<i64>) -> Result<()> {
-    let Some(expected) = recorded_size.filter(|n| *n > 0) else {
-        return Ok(());
+/// What [`check_integrity`] found, without extracting anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Integrity {
+    /// The index of the archive reads and agrees with the file.
+    Intact,
+    /// The archive cannot be read as a whole: cut short or corrupt. The text
+    /// says what failed (for the journal, not for the screen).
+    Damaged(String),
+    /// Not judged: another format (RAR, anything else), an encrypted or
+    /// unsupported 7z, a file another program holds. Never a reason to refuse.
+    Unchecked,
+}
+
+/// A light integrity check, no extraction and no file content read beyond
+/// the archive's own index.
+///
+/// - zip and jar (a jar is a zip): the central directory must read, and every
+///   entry must point at a local header that lies inside the file.
+/// - 7z: the signature header and the end header (the file list) must read
+///   and pass their checksums.
+///
+/// Only a failure that extraction would hit too is [`Integrity::Damaged`].
+/// The extension decides the format, as in [`extract`].
+#[must_use]
+pub fn check_integrity(path: &Path) -> Integrity {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "zip" | "jar" => check_zip(path),
+        "7z" => check_7z(path),
+        _ => Integrity::Unchecked,
+    }
+}
+
+fn is_cut_or_corrupt(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+    )
+}
+
+fn check_zip(path: &Path) -> Integrity {
+    let Ok(file) = fs::File::open(path) else {
+        return Integrity::Unchecked;
     };
+    let Ok(file_len) = file.metadata().map(|meta| meta.len()) else {
+        return Integrity::Unchecked;
+    };
+    let judge = |error: zip::result::ZipError, what: &str| match error {
+        zip::result::ZipError::InvalidArchive(why) => Integrity::Damaged(format!("{what} : {why}")),
+        zip::result::ZipError::Io(io) if is_cut_or_corrupt(&io) => {
+            Integrity::Damaged(format!("{what} : {io}"))
+        }
+        _ => Integrity::Unchecked,
+    };
+    let mut zip = match zip::ZipArchive::new(file) {
+        Ok(zip) => zip,
+        Err(error) => return judge(error, "répertoire central illisible"),
+    };
+    for index in 0..zip.len() {
+        let entry = match zip.by_index_raw(index) {
+            Ok(entry) => entry,
+            Err(error) => return judge(error, "entrée illisible"),
+        };
+        if entry.data_start().saturating_add(entry.compressed_size()) > file_len {
+            return Integrity::Damaged(format!(
+                "l'entrée « {} » dépasse la fin du fichier",
+                entry.name()
+            ));
+        }
+    }
+    Integrity::Intact
+}
+
+fn check_7z(path: &Path) -> Integrity {
+    match sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty()) {
+        Ok(_) => Integrity::Intact,
+        Err(error) => judge_7z_error(&error),
+    }
+}
+
+/// What a 7z reading error says about the file. Only a file that ends too soon
+/// or whose headers do not add up is damaged; a limit of the library
+/// ("Cannot handle…", "Not implemented…", "unsupported…", a password, a method
+/// it does not know) says nothing about the file and is not judged.
+fn judge_7z_error(error: &sevenz_rust::Error) -> Integrity {
+    use sevenz_rust::Error;
+    match error {
+        Error::BadSignature(_)
+        | Error::ChecksumVerificationFailed
+        | Error::NextHeaderCrcMismatch
+        | Error::BadTerminatedStreamsInfo(_)
+        | Error::BadTerminatedUnpackInfo
+        | Error::BadTerminatedPackInfo(_)
+        | Error::BadTerminatedSubStreamsInfo
+        | Error::BadTerminatedheader(_) => Integrity::Damaged(format!("{error}")),
+        Error::Io(io, _) if is_cut_or_corrupt(io) => Integrity::Damaged(format!("{error}")),
+        // The one `Other` this reader raises for a start header it cannot repair.
+        Error::Other(why) if why.contains("corrupt") => Integrity::Damaged(format!("{error}")),
+        _ => Integrity::Unchecked,
+    }
+}
+
+/// Refuse an archive that cannot be unpacked whole: smaller on disk than the
+/// size recorded when it was downloaded, or failing [`check_integrity`] (a
+/// transfer cut short records the cut size, so the size alone proves nothing).
+/// A size never known (`None`) skips the size test only; a file that is not
+/// there is left to the extraction, which says so in its own words.
+pub fn ensure_complete(archive_path: &Path, recorded_size: Option<i64>) -> Result<()> {
     let Ok(meta) = fs::metadata(archive_path) else {
         // Missing file: the extraction reports it with its own message.
         return Ok(());
     };
-    if meta.len() < expected as u64 {
-        const MIB: f64 = 1_048_576.0;
-        return Err(CoreError::Archive(format!(
-            "L'archive est incomplète ({:.1} Mo sur {:.1} Mo). Retélécharge-la.",
-            meta.len() as f64 / MIB,
-            expected as f64 / MIB
-        )));
+    if let Some(expected) = recorded_size.filter(|n| *n > 0) {
+        if meta.len() < expected as u64 {
+            const MIB: f64 = 1_048_576.0;
+            return Err(CoreError::Archive(format!(
+                "L'archive est incomplète ({:.1} Mo sur {:.1} Mo). Retélécharge-la.",
+                meta.len() as f64 / MIB,
+                expected as f64 / MIB
+            )));
+        }
+    }
+    if matches!(check_integrity(archive_path), Integrity::Damaged(_)) {
+        return Err(CoreError::Archive(TRUNCATED_MESSAGE.to_string()));
     }
     Ok(())
 }
@@ -498,19 +617,32 @@ mod tests {
         assert!(!err.contains("UnexpectedEof"));
     }
 
+    /// A small valid zip with one noisy entry.
+    fn write_zip(path: &Path, seed: u32) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("a.bin", options).unwrap();
+        writer.write_all(&noisy(50_000, seed)).unwrap();
+        writer.finish().unwrap();
+        fs::read(path).unwrap()
+    }
+
     #[test]
     fn ensure_complete_refuses_a_file_smaller_than_the_recorded_size() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mod.7z");
-        fs::write(&path, vec![0_u8; 1_048_576]).unwrap();
+        let path = dir.path().join("mod.zip");
+        let bytes = write_zip(&path, 3);
+        let size = bytes.len() as i64;
 
-        let err = ensure_complete(&path, Some(3 * 1_048_576))
+        // Smaller than the size recorded at download time: refused on the size.
+        let err = ensure_complete(&path, Some(size + 3 * 1_048_576))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("incomplète (1.0 Mo sur 3.0 Mo)"), "{err}");
+        assert!(err.contains("incomplète ("), "{err}");
         assert!(err.contains("Retélécharge-la"));
 
-        assert!(ensure_complete(&path, Some(1_048_576)).is_ok());
+        // The right size, and no recorded size at all: both pass on a whole zip.
+        assert!(ensure_complete(&path, Some(size)).is_ok());
         assert!(ensure_complete(&path, None).is_ok());
         assert!(ensure_complete(&dir.path().join("missing.7z"), Some(10)).is_ok());
     }
@@ -524,6 +656,148 @@ mod tests {
         let result = extract(&fake, dir.path());
 
         assert!(matches!(result, Err(CoreError::Archive(_))));
+    }
+
+    /// AP0 pinned the old behavior (a cut zip whose recorded size is the cut
+    /// size was accepted). AP3 changes it: the central directory is read, so
+    /// the cut is found whatever size was recorded.
+    #[test]
+    fn ensure_complete_refuses_a_cut_zip_whose_recorded_size_is_the_cut_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join("full.zip");
+        let bytes = write_zip(&full, 7);
+        let cut = dir.path().join("cut.zip");
+        fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        let recorded = fs::metadata(&cut).unwrap().len() as i64;
+
+        let err = ensure_complete(&cut, Some(recorded))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("incomplète ou abîmée"), "{err}");
+        assert!(ensure_complete(&cut, None).is_err());
+        // Opening the archive agrees with the check.
+        assert!(extract(&cut, &dir.path().join("out")).is_err());
+        // Against the size of the full file the size test refuses it as before.
+        assert!(ensure_complete(&cut, Some(bytes.len() as i64)).is_err());
+        // The whole file still passes.
+        assert!(ensure_complete(&full, Some(bytes.len() as i64)).is_ok());
+    }
+
+    #[test]
+    fn check_integrity_tells_a_whole_zip_from_a_cut_or_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = dir.path().join("whole.zip");
+        let bytes = write_zip(&whole, 9);
+        assert_eq!(check_integrity(&whole), Integrity::Intact);
+
+        for (name, keep) in [
+            ("half.zip", bytes.len() / 2),
+            ("one.zip", 1),
+            ("none.zip", 0),
+        ] {
+            let cut = dir.path().join(name);
+            fs::write(&cut, &bytes[..keep]).unwrap();
+            assert!(
+                matches!(check_integrity(&cut), Integrity::Damaged(_)),
+                "{name}: {:?}",
+                check_integrity(&cut)
+            );
+        }
+        // A zip missing only its last bytes (the end record) is cut too.
+        let tail = dir.path().join("tail.zip");
+        fs::write(&tail, &bytes[..bytes.len() - 5]).unwrap();
+        assert!(matches!(check_integrity(&tail), Integrity::Damaged(_)));
+        // A file that is not there is not judged here.
+        assert_eq!(
+            check_integrity(&dir.path().join("gone.zip")),
+            Integrity::Unchecked
+        );
+    }
+
+    #[test]
+    fn a_jar_is_checked_like_a_zip_and_an_unknown_extension_is_not_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("mod.jar");
+        let bytes = write_zip(&jar, 11);
+        assert_eq!(check_integrity(&jar), Integrity::Intact);
+        let cut = dir.path().join("cut.jar");
+        fs::write(&cut, &bytes[..bytes.len() / 3]).unwrap();
+        assert!(matches!(check_integrity(&cut), Integrity::Damaged(_)));
+
+        let other = dir.path().join("mod.rar");
+        fs::write(&other, b"not really a rar").unwrap();
+        assert_eq!(check_integrity(&other), Integrity::Unchecked);
+        assert!(ensure_complete(&other, None).is_ok());
+    }
+
+    #[test]
+    fn check_integrity_reads_a_7z_header_and_finds_a_cut_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), noisy(200_000, 5)).unwrap();
+        let whole = dir.path().join("mod.7z");
+        sevenz_rust::compress_to_path(&src, &whole).unwrap();
+        let bytes = fs::read(&whole).unwrap();
+        assert_eq!(check_integrity(&whole), Integrity::Intact);
+
+        for (name, keep) in [
+            ("half.7z", bytes.len() / 2),
+            ("nearly.7z", bytes.len() - 3),
+            ("tiny.7z", 5),
+            ("none.7z", 0),
+        ] {
+            let cut = dir.path().join(name);
+            fs::write(&cut, &bytes[..keep]).unwrap();
+            assert!(
+                matches!(check_integrity(&cut), Integrity::Damaged(_)),
+                "{name}: {:?}",
+                check_integrity(&cut)
+            );
+        }
+        // Same through the install-time gate, with the cut size as recorded size.
+        let cut = dir.path().join("half.7z");
+        let recorded = fs::metadata(&cut).unwrap().len() as i64;
+        assert!(ensure_complete(&cut, Some(recorded)).is_err());
+        assert!(ensure_complete(&whole, Some(bytes.len() as i64)).is_ok());
+    }
+
+    #[test]
+    fn a_7z_library_limit_is_not_judged_but_a_cut_header_is() {
+        use sevenz_rust::Error;
+        let limits = [
+            Error::other("Cannot handle next_header_size 99"),
+            Error::other("Not implemented:external != 0"),
+            Error::other("Additional streams unsupported"),
+            Error::other("Broken or unsupported archive: no Header"),
+            Error::unsupported("Unsupported method"),
+            Error::UnsupportedCompressionMethod("AES".into()),
+            Error::PasswordRequired,
+            Error::ExternalUnsupported,
+            Error::MaxMemLimited {
+                max_kb: 1,
+                actaul_kb: 2,
+            },
+        ];
+        for error in &limits {
+            assert_eq!(judge_7z_error(error), Integrity::Unchecked, "{error}");
+        }
+        let damaged = [
+            Error::ChecksumVerificationFailed,
+            Error::NextHeaderCrcMismatch,
+            Error::BadSignature([0; 6]),
+            Error::other("Start header corrupt and unable to guess end header"),
+            Error::io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        ];
+        for error in &damaged {
+            assert!(
+                matches!(judge_7z_error(error), Integrity::Damaged(_)),
+                "{error}"
+            );
+        }
+        // An I/O error that is not an end of file (a busy file) is not judged.
+        let busy = Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(judge_7z_error(&busy), Integrity::Unchecked);
     }
 
     #[test]

@@ -12,7 +12,9 @@ mod lot_b_tests;
 #[cfg(test)]
 mod mod_table_tests;
 mod msa_store;
+mod pack_install;
 mod paths;
+mod reconcile;
 mod source_page;
 
 use commands::launch::{skyrim_install_paths, SessionReportDto};
@@ -877,12 +879,16 @@ pub fn run() {
             busy_mods: Mutex::new(HashSet::new()),
             msa_pending: Mutex::new(None),
         })
+        .manage(reconcile::ReconcileTask::default())
         .setup(|app| {
             // Must happen here, before the event loop runs — see
             // `browser::create_parked` for why lazy creation deadlocks.
             if let Err(e) = browser::create_parked(app.handle()) {
                 eprintln!("[browser] indisponible : {e}");
             }
+            // The Core is open and the state is managed: the pass over the
+            // archives already on disk can start, off the UI thread.
+            reconcile::start(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -918,6 +924,8 @@ pub fn run() {
             commands::loadouts::minecraft_sync_mods,
             commands::loadouts::import_manual_mod,
             commands::loadouts::minecraft_content,
+            commands::loadouts::minecraft_packs,
+            commands::loadouts::install_pack,
             commands::browser::browser_show,
             commands::browser::browser_hide,
             commands::browser::browser_navigate,
@@ -975,6 +983,12 @@ pub fn run() {
             commands::mc_loader::mc_loader_status,
             commands::mc_loader::install_branch_mc_loader
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ModLab");
+        .build(tauri::generate_context!())
+        .expect("error while building ModLab")
+        .run(|app, event| {
+            // The background pass stops between two reads and resumes next time.
+            if let tauri::RunEvent::Exit = event {
+                reconcile::shutdown(app);
+            }
+        });
 }

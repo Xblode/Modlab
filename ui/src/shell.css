@@ -831,18 +831,19 @@
   .rhead .tab:hover .x, .rhead .tab[aria-selected="true"] .x{ pointer-events:auto; }
   .rhead .tab .x:hover{ background:var(--hover-ov); color:var(--t1); }
   .rbody{ flex:1; min-height:0; padding:4px 0 12px; display:flex; flex-direction:column; overflow:hidden; }
-  /* Inset card: 8 px and --r on all four corners, same as the old floating drawer.
-     The outer column stays the resize box; the card is what you see. */
-  .utility-card{ flex:1 1 auto; min-width:0; min-height:0; display:flex; flex-direction:column; overflow:hidden; background:var(--bg-utility); border:1px solid var(--line); border-radius:var(--r); box-shadow:var(--sh-float); }
-  .utility-card > .rhead{ align-items:flex-end; height:auto; min-height:calc(var(--ctl-sm) + 8px); padding:6px 12px 0; background:var(--bg-utility); border-bottom:0; box-shadow:inset 0 -1px 0 var(--line); }
+  /* Classic aside: flush to the right and bottom edges, square corners, no shadow.
+     Only a left border separates it from the content. */
+  .utility-card{ flex:1 1 auto; min-width:0; min-height:0; display:flex; flex-direction:column; overflow:hidden; background:var(--bg-utility); border:0; border-left:1px solid var(--line); border-radius:0; box-shadow:none; }
+  .utility-card > .rhead{ align-items:flex-end; height:auto; min-height:0; padding:6px 6px 0; background:var(--bg-utility); border-bottom:0; box-shadow:inset 0 -1px 0 var(--line); }
   .utility-card .rhead-tabs{ align-items:flex-end; }
-  .utility-card > .rhead > .rhead-close{ margin:0 0 4px 4px; }
+  .utility-card > .rhead > .rhead-close{ align-self:center; margin:-6px 0 0 4px; }
   /* rbody + onglets fill : surface sombre unique (--bg-content = --c2) ; rhead reste --bg-utility. */
   .side-drawer > .rbody,
   .right > .rbody,
   .utility-card > .rbody{ padding:0; background:var(--bg-content); }
   .side-drawer .rhead .tab::after,
   .utility-card .rhead .tab::after{ background:var(--bg-utility); }
+  .utility-card .rhead .tab[aria-selected="true"]{ background:var(--c2); }
   .utility-col .drawer-tab.is-fill,
   .side-drawer .drawer-tab.is-fill{ background:var(--bg-content); }
   .drawer-tab{ flex:1; min-height:0; overflow:auto; }
@@ -1304,7 +1305,7 @@
     overflow:visible;
     background:transparent;
     border-left:0;
-    padding:8px;
+    padding:0;
   }
   .shell-row > .utility-col{
     position:relative;

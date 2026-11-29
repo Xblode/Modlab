@@ -227,6 +227,10 @@ fn the_row_json_has_exactly_the_keys_the_interface_reads() {
         "sizeBytes",
         "installedAt",
         "downloadedAt",
+        "verifying",
+        "archiveProblem",
+        "page",
+        "unclassified",
     ];
     expected.sort_unstable();
     assert_eq!(keys, expected);

@@ -1,15 +1,42 @@
-import { InstanceFolderTable } from "../../components/Features/Minecraft/InstanceFolderTable";
-import { useMinecraftContent } from "../../hooks/useMinecraftContent";
+import { useState } from "react";
+import { installPack, uninstallMod, type PackLine } from "../../api";
+import { PackLinesTable } from "../../components/Features/Minecraft/PackLinesTable";
+import { useMinecraftPacks } from "../../hooks/useMinecraftPacks";
 import { Ico } from "../../Ico";
 
 /**
- * Resource packs and shader packs of the detected Minecraft instance — real
- * directory listings from the Core, not a mock. What is *not* here: pack
- * metadata (`pack.mcmeta`, format version, compatibility) — that needs the
- * archives actually opened, which is separate work from listing them.
+ * Resource packs and shader packs of the active Minecraft instance: the packs
+ * ModLab downloaded (installed by itself when their content was recognised, or
+ * waiting for « Installer ») merged by the Core with the files really in
+ * `resourcepacks/` and `shaderpacks/`. Installer and Désinstaller are the
+ * only actions here; enabling a pack is not handled yet.
  */
-export default function PacksPage() {
-  const { content, error } = useMinecraftContent();
+export default function PacksPage({ loadoutId }: { loadoutId: number | null }) {
+  const { lines, error, reload } = useMinecraftPacks(loadoutId);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<number>>(new Set());
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  async function run(
+    line: PackLine,
+    action: (modId: number, loadout: number) => Promise<unknown>,
+  ) {
+    if (line.modId == null || loadoutId == null) return;
+    const modId = line.modId;
+    setActionError(null);
+    setBusyIds((prev) => new Set(prev).add(modId));
+    try {
+      await action(modId, loadoutId);
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyIds((prev) => {
+        const next = new Set(prev);
+        next.delete(modId);
+        return next;
+      });
+      reload();
+    }
+  }
 
   if (error) {
     return (
@@ -26,23 +53,18 @@ export default function PacksPage() {
   }
 
   return (
-    <InstanceFolderTable
-      sections={[
-        {
-          title: "Resource packs",
-          icon: "image",
-          names: content?.resourcePacks ?? null,
-          emptyTitle: "Aucun resource pack",
-          emptyHint: "Rien dans resourcepacks/",
-        },
-        {
-          title: "Shader packs",
-          icon: "sparkle",
-          names: content?.shaderPacks ?? null,
-          emptyTitle: "Aucun shader pack",
-          emptyHint: "Rien dans shaderpacks/",
-        },
-      ]}
-    />
+    <>
+      {actionError ? (
+        <div className="content muted" role="alert">
+          {actionError}
+        </div>
+      ) : null}
+      <PackLinesTable
+        lines={lines}
+        busyIds={busyIds}
+        onInstall={(line) => void run(line, installPack)}
+        onUninstall={(line) => void run(line, uninstallMod)}
+      />
+    </>
   );
 }

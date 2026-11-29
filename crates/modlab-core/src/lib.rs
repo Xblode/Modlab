@@ -15,12 +15,15 @@ use std::path::Path;
 
 pub mod adapter_registry;
 pub mod archive;
+pub mod archives;
 pub mod conflicts;
 pub mod data_root;
+mod db_backup;
 pub mod dependencies;
 pub mod dir_listing;
 pub mod download;
 pub mod download_dirs;
+pub mod download_page;
 pub mod filename_meta;
 pub mod files;
 pub mod game_adapter;
@@ -265,10 +268,15 @@ pub struct Core {
 
 impl Core {
     /// Open (or create) the engine database at `path` and apply migrations.
+    ///
+    /// A database that already holds data and has no `archive` table yet is
+    /// copied next to itself first (`<name>.before-archives.bak`, once). When
+    /// that copy cannot be made, the open fails and nothing is changed.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
         let db = Connection::open(path)?;
         let core = Self { db };
-        core.migrate()?;
+        core.migrate(Some(path))?;
         Ok(core)
     }
 
@@ -277,11 +285,42 @@ impl Core {
     pub fn open_in_memory() -> Result<Self> {
         let db = Connection::open_in_memory()?;
         let core = Self { db };
-        core.migrate()?;
+        core.migrate(None)?;
         Ok(core)
     }
 
-    fn migrate(&self) -> Result<()> {
+    /// Whether the database already holds user tables, and has no `archive`
+    /// table yet: the one situation where the archive migration changes a
+    /// database somebody has been using.
+    fn needs_archive_safety_copy(&self) -> Result<bool> {
+        let count = |sql: &str| -> Result<i64> {
+            self.db
+                .query_row(sql, [], |row| row.get(0))
+                .map_err(CoreError::from)
+        };
+        let has_archive =
+            count("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'archive'")?
+                > 0;
+        let user_tables = count(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )?;
+        Ok(!has_archive && user_tables > 0)
+    }
+
+    /// `db_path` is the database file, `None` for an in-memory database
+    /// (nothing to copy).
+    fn migrate(&self, db_path: Option<&Path>) -> Result<()> {
+        // Before anything changes: the safety copy. If it fails, the open
+        // fails and the database file is exactly as it was.
+        let backup = match db_path {
+            Some(db_path) if self.needs_archive_safety_copy()? => Some(db_backup::copy_once(
+                &self.db,
+                db_path,
+                ".before-archives.bak",
+            )?),
+            _ => None,
+        };
         // Event log described in .bframe/ARCHITECTURE.md, plus a
         // first slice of the Loadout/Mod/LoadoutEntry domain (the data
         // model, simplified: no Archive/Blob/ModFile/LoadoutRevision yet —
@@ -406,7 +445,48 @@ impl Core {
                 PRIMARY KEY (instance_id, slot_id)
             );",
         )?;
+        // The list of archives (see `archives`, its only writer). `state` is
+        // one of ready | missing | incomplete | hashing | trashed, checked in
+        // Rust and not by a CHECK: adding a state later must not rebuild the
+        // table. `hash` is filled when a download finishes (or by a later
+        // step for an older file); the partial unique index makes one content
+        // one row.
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS archive (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                hash          TEXT,
+                size_bytes    INTEGER,
+                path          TEXT NOT NULL,
+                path_key      TEXT NOT NULL UNIQUE,
+                file_name     TEXT NOT NULL,
+                state         TEXT NOT NULL,
+                first_seen_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS archive_hash_unique
+                ON archive(hash) WHERE hash IS NOT NULL;",
+        )?;
+        // Nullable: rows that predate the table are attached by
+        // `archives::migrate_existing` below. `archive_path` stays written.
+        // What the background pass remembers of a file it judged unreadable or
+        // could not merge (size and modification time), so it is not read again
+        // at every start unless the file changes. Additive, nullable.
+        self.add_column_if_missing("archive", "judged_size", "INTEGER")?;
+        self.add_column_if_missing("archive", "judged_mtime", "INTEGER")?;
+        self.add_column_if_missing("mod_", "archive_id", "INTEGER REFERENCES archive(id)")?;
+        self.add_column_if_missing("download", "archive_id", "INTEGER REFERENCES archive(id)")?;
+        // Which page the mod's archive belongs to (`mods` | `packs` | `unclassified`,
+        // see `download_page`). Nullable: nothing stored means the Mods table. Additive
+        // and idempotent; filled when a download ends and, for older rows, when a branch opens.
+        self.add_column_if_missing("mod_", "page", "TEXT")?;
+        self.db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS mod_archive_id ON mod_(archive_id);
+             CREATE INDEX IF NOT EXISTS download_archive_id ON download(archive_id);",
+        )?;
         self.backfill_instances()?;
+        archives::migrate_existing(self, backup.as_ref())?;
+        // A verification the previous run did not finish must not leave a row
+        // stuck in `hashing` (and its mod uninstallable).
+        archives::recover_interrupted(self)?;
         Ok(())
     }
 
@@ -894,7 +974,10 @@ impl Core {
              VALUES (?1, ?2, ?3, 'archived', ?2, ?4)",
             (name, archive_path, version, category),
         )?;
-        Ok(self.db.last_insert_rowid())
+        let mod_id = self.db.last_insert_rowid();
+        // `archive_path` stays written; the row also points at its archive.
+        archives::link_mod(self, mod_id, archive_path, false);
+        Ok(mod_id)
     }
 
     /// A mod row for a transfer that has started and not landed yet.
@@ -905,7 +988,9 @@ impl Core {
              VALUES (?1, ?2, NULL, 'downloading', ?2)",
             (name, archive_path),
         )?;
-        Ok(self.db.last_insert_rowid())
+        let mod_id = self.db.last_insert_rowid();
+        archives::link_mod(self, mod_id, archive_path, true);
+        Ok(mod_id)
     }
 
     /// Download row, mod row and loadout entry, together or not at all.
@@ -945,12 +1030,18 @@ impl Core {
 
     /// Point a still-downloading mod at a different archive (a deduped copy
     /// that was already on disk). No-op once the row has left `downloading`.
+    ///
+    /// The archive row follows (`incomplete` when new: a caller that knows the
+    /// file is whole registers it again as `ready`).
     pub(crate) fn retarget_downloading_archive(&self, mod_id: i64, path: &str) -> Result<()> {
-        self.db.execute(
+        let changed = self.db.execute(
             "UPDATE mod_ SET source_path = ?1, archive_path = ?1 \
              WHERE id = ?2 AND status = 'downloading' AND deleted_at IS NULL",
             (path, mod_id),
         )?;
+        if changed > 0 {
+            archives::link_mod(self, mod_id, path, true);
+        }
         Ok(())
     }
 
@@ -1319,7 +1410,12 @@ impl Core {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             (url, file_name, path, size_bytes, phase),
         )?;
-        Ok(self.db.last_insert_rowid())
+        let download_id = self.db.last_insert_rowid();
+        // A finished capture is read from the disk; a transfer under way is
+        // `incomplete` whatever the disk holds so far.
+        let in_flight = phase != crate::download::PHASE_ARCHIVED;
+        archives::link_download(self, download_id, path, file_name, size_bytes, in_flight);
+        Ok(download_id)
     }
 
     pub(crate) fn set_download_phase(&self, download_id: i64, phase: &str) -> Result<()> {
@@ -1489,10 +1585,22 @@ impl Core {
     /// Where the browser actually wrote the file, when that path differs from
     /// the destination recorded at `begin`.
     pub(crate) fn set_download_path(&self, download_id: i64, path: &str) -> Result<()> {
-        self.db.execute(
+        let changed = self.db.execute(
             "UPDATE download SET path = ?1 WHERE id = ?2",
             (path, download_id),
         )?;
+        if changed > 0 {
+            // Only a transfer under way is re-pointed this way.
+            let file_name: String = self
+                .db
+                .query_row(
+                    "SELECT file_name FROM download WHERE id = ?1",
+                    [download_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|_| archives::stored_file_name(path));
+            archives::link_download(self, download_id, path, &file_name, None, true);
+        }
         Ok(())
     }
 
@@ -1739,6 +1847,96 @@ mod tests {
     fn opens_in_memory_and_migrates() {
         let core = Core::open_in_memory().expect("should open and migrate cleanly");
         assert_eq!(core.event_count().unwrap(), 0);
+    }
+
+    /// Characterization (AP0): reference schema of a brand-new database, the
+    /// baseline for the AP1 migration. Opening twice changes nothing.
+    #[test]
+    fn a_fresh_database_gets_the_current_schema_and_reopening_is_a_no_op() {
+        fn schema(core: &Core) -> Vec<(String, String)> {
+            let mut stmt = core
+                .db
+                .prepare(
+                    "SELECT name, COALESCE(sql, '') FROM sqlite_master \
+                     WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' \
+                     ORDER BY name",
+                )
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        }
+        fn columns(core: &Core, table: &str) -> Vec<String> {
+            let mut stmt = core
+                .db
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fresh.db");
+        let first = {
+            let core = Core::open(&db_path).unwrap();
+            let tables: Vec<String> = schema(&core).into_iter().map(|(name, _)| name).collect();
+            for expected in ["mod_", "loadout_entry", "loadout", "download"] {
+                assert!(tables.iter().any(|t| t == expected), "missing {expected}");
+            }
+            // AP1: the list of archives is a table of its own. The ledger
+            // still carries no hash (it lives on the archive), and each of
+            // `mod_` and `download` gains a nullable `archive_id` next to the
+            // columns it already had.
+            assert!(tables.iter().any(|t| t == "archive"));
+            assert_eq!(
+                columns(&core, "archive"),
+                [
+                    "id",
+                    "hash",
+                    "size_bytes",
+                    "path",
+                    "path_key",
+                    "file_name",
+                    "state",
+                    "first_seen_at",
+                    // AP3: what the background pass remembers of a judged file.
+                    "judged_size",
+                    "judged_mtime"
+                ]
+            );
+            let download = columns(&core, "download");
+            assert!(!download.iter().any(|c| c == "hash"));
+            assert!(download.iter().any(|c| c == "file_name"));
+            assert!(download.iter().any(|c| c == "size_bytes"));
+            assert!(download.iter().any(|c| c == "archive_id"));
+            let mod_columns = columns(&core, "mod_");
+            assert!(mod_columns.iter().any(|c| c == "source_path"));
+            assert!(
+                mod_columns.iter().any(|c| c == "archive_path"),
+                "archive_path stays, written as a mirror"
+            );
+            assert!(mod_columns.iter().any(|c| c == "archive_id"));
+            let indexes: Vec<String> = schema(&core)
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("archive_hash"))
+                .map(|(_, sql)| sql)
+                .collect();
+            assert_eq!(indexes.len(), 1);
+            assert!(indexes[0].contains("UNIQUE") && indexes[0].contains("WHERE hash IS NOT NULL"));
+            // A brand-new file holds nothing yet, so nothing is copied.
+            assert!(!dir.path().join("fresh.db.before-archives.bak").exists());
+            schema(&core)
+        };
+
+        let core = Core::open(&db_path).unwrap();
+        assert_eq!(
+            schema(&core),
+            first,
+            "a second open must not alter the schema"
+        );
     }
 
     #[test]

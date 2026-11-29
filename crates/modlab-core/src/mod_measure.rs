@@ -486,7 +486,7 @@ fn file_mtime_str(path: Option<&str>) -> Option<String> {
     file_mtime(Path::new(path?))
 }
 
-fn modified_iso(path: &Path) -> Option<String> {
+pub(crate) fn modified_iso(path: &Path) -> Option<String> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
     system_time_iso(modified)
 }

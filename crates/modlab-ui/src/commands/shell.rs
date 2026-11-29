@@ -60,6 +60,9 @@ pub(crate) fn get_shell_snapshot(
     if hydrate_metadata.unwrap_or(true) {
         if let Some(id) = selected {
             modlab_core::mod_measure::fill_branch(&core, id).map_err(|e| e.to_string())?;
+            // Lines filed before pages existed: read once, shown on their page.
+            modlab_core::download_page::fill_branch(&core, crate::registry(), id)
+                .map_err(|e| e.to_string())?;
             crate::refresh_branch_metadata(&core, id)?;
             crate::fill_branch_categories(&core, id)?;
         }

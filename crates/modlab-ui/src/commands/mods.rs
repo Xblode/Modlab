@@ -361,55 +361,63 @@ pub(crate) async fn uninstall_mod(
 ) -> Result<Vec<ModRowDto>, String> {
     off_ui(move || {
         let state = app.state::<AppState>();
-        let _busy = state.claim_mod(mod_id)?;
-        let core = state.core.lock().map_err(|e| e.to_string())?;
-        // Before the mod's folder goes: the engine's root files are taken out of
-        // the game's install root while their source still exists. Commit the
-        // engine guard only after the Core uninstall Plan succeeds.
-        let mut engine_guard =
-            sync_engine_mod_direct_install(&core, &state, loadout_id, mod_id, false)?;
-        let source = loadout::entries(&core, loadout_id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|row| row.mod_id == mod_id)
-            .map(|row| row.source_path);
-        let placed = source.as_ref().and_then(|source| {
-            crate::adapter_for_loadout(&core, loadout_id)
-                .ok()
-                .flatten()
-                .and_then(|adapter| adapter.retract_files(&state.data_root, mod_id, source))
-        });
-        let mut guards = Vec::new();
-        if let Some(paths) = placed {
-            for path in paths {
-                if let Some(guard) = modlab_core::files::trash_for_rollback(&state.data_root, &path)
-                    .map_err(|e| e.to_string())?
-                {
-                    guards.push(guard);
-                }
-            }
-        }
-        let uninstalled = modlab_core::install::uninstall_mod(
-            &core,
-            &state.data_root,
-            loadout_id,
-            mod_id,
-            &modlab_core::install::mod_dir(&state.data_root, mod_id),
-        );
-        if let Err(err) = uninstalled {
-            drop(guards);
-            // engine_guard drops without commit → restores SKSE root files
-            return Err(err.to_string());
-        }
-        if let Some(g) = engine_guard.as_mut() {
-            g.commit();
-        }
-        for guard in guards {
-            guard.commit();
-        }
-        entries_dto(&core, loadout_id)
+        run_uninstall(&state, mod_id, loadout_id)
     })
     .await
+}
+
+/// The body of `uninstall_mod`, without the Tauri wrapper.
+pub(crate) fn run_uninstall(
+    state: &AppState,
+    mod_id: i64,
+    loadout_id: i64,
+) -> Result<Vec<ModRowDto>, String> {
+    let _busy = state.claim_mod(mod_id)?;
+    let core = state.core.lock().map_err(|e| e.to_string())?;
+    // Before the mod's folder goes: the engine's root files are taken out of
+    // the game's install root while their source still exists. Commit the
+    // engine guard only after the Core uninstall Plan succeeds.
+    let mut engine_guard = sync_engine_mod_direct_install(&core, state, loadout_id, mod_id, false)?;
+    let source = loadout::entries(&core, loadout_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|row| row.mod_id == mod_id)
+        .map(|row| row.source_path);
+    let placed = source.as_ref().and_then(|source| {
+        crate::adapter_for_loadout(&core, loadout_id)
+            .ok()
+            .flatten()
+            .and_then(|adapter| adapter.retract_files(&state.data_root, mod_id, source))
+    });
+    let mut guards = Vec::new();
+    if let Some(paths) = placed {
+        for path in paths {
+            if let Some(guard) = modlab_core::files::trash_for_rollback(&state.data_root, &path)
+                .map_err(|e| e.to_string())?
+            {
+                guards.push(guard);
+            }
+        }
+    }
+    let uninstalled = modlab_core::install::uninstall_mod(
+        &core,
+        &state.data_root,
+        loadout_id,
+        mod_id,
+        &modlab_core::install::mod_dir(&state.data_root, mod_id),
+    );
+    if let Err(err) = uninstalled {
+        drop(guards);
+        // engine_guard drops without commit → restores SKSE root files
+        return Err(err.to_string());
+    }
+    if let Some(g) = engine_guard.as_mut() {
+        g.commit();
+    }
+    for guard in guards {
+        guard.commit();
+    }
+    entries_dto(&core, loadout_id)
 }
 
 /// Move an archived mod (not-yet-extracted only) to a different instance.
@@ -525,7 +533,7 @@ fn fomod_branch(core: &Core, loadout_id: i64) -> Result<fomod_wizard::Branch, St
 
 /// Read, copy, commit: the three steps of `modlab_core::install_flow`, with
 /// the database lock taken only around the first and the last.
-fn run_install(
+pub(crate) fn run_install(
     state: &AppState,
     mod_id: i64,
     loadout_id: i64,

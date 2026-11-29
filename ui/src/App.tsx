@@ -27,7 +27,7 @@ import { CommandPalette, type PaletteItem } from "./components/Features/CommandP
 import { CreateLoadoutDialog } from "./components/Features/LoadoutDialogs/CreateLoadoutDialog";
 import { CreateBranchDialog } from "./components/Features/LoadoutDialogs/CreateBranchDialog";
 import { Mo2ImportDialog } from "./components/Features/LoadoutDialogs/Mo2ImportDialog";
-import { Toast } from "./components/ui";
+import { Button, Toast } from "./components/ui";
 import { BranchHeader } from "./components/Features/Instance/BranchHeader";
 import { ShellToolbar } from "./components/Features/Instance/ShellToolbar";
 import { ShellMainContent } from "./shell/ShellMainContent";
@@ -339,7 +339,6 @@ export default function App() {
       onOpenWeb={handleTitleWebClick}
       onOpenAi={() => utility.toggleRight("claude")}
       onOpenConsole={() => utility.toggleRight("console")}
-      onOpenSearch={() => setPaletteOpen(true)}
       hideTabs={nav.act === "settings" || nav.act === "profile" || nav.act === "community"}
       tabs={nav.tabs}
       currentTab={nav.currentTab}
@@ -433,6 +432,7 @@ export default function App() {
           onToggleExpanded={(id) => setExpanded((current) => toggleExpandedGame(current, id))}
           onAddGame={() => instance.unwired("Ajouter un jeu")}
           onPlay={() => void instance.play()}
+          onSearch={() => setPaletteOpen(true)}
           onShare={() => setToast("Partage d’instance : pas encore branché.")}
           onRenameLoadout={(name) => void instance.renameActiveLoadout(name)}
           onSetLoadoutChannel={(channel) => void instance.setActiveLoadoutChannel(channel)}
@@ -443,8 +443,6 @@ export default function App() {
           onSetLoadoutChannelById={(id, channel) => void instance.setLoadoutChannelById(id, channel)}
           onDeleteLoadout={(id) => void instance.deleteLoadoutById(id)}
           onRestoreLoadout={(id, name) => instance.restoreLoadoutById(id, name)}
-          query={mods.query}
-          onQueryChange={mods.setQuery}
           onOpenTransactions={() => dock.setTxOpen(true)}
           settingsMenu={nav.settingsMenu}
           onSettingsMenu={nav.setSettingsMenu}
@@ -545,6 +543,15 @@ export default function App() {
       overlays={
         <>
           {toast ? <Toast icon="check">{toast}</Toast> : null}
+          {dock.packNotice ? (
+            // The toast is click-through by default: this one carries a button.
+            <Toast icon="check" style={{ pointerEvents: "auto", bottom: 84 }}>
+              {dock.packNotice.message}{" "}
+              <Button variant="sm" onClick={() => void dock.undoPackNotice()}>
+                Désinstaller
+              </Button>
+            </Toast>
+          ) : null}
           <CommandPalette
             open={paletteOpen}
             items={paletteItems}

@@ -60,6 +60,26 @@ fn named(name: String, version: Option<String>, id: Option<String>) -> FilenameF
     }
 }
 
+/// The file name without a Windows ` (n)` copy suffix before the extension:
+/// `SkyUI-12604-6-11-1778020881 (3).7z` → `SkyUI-12604-6-11-1778020881.7z`.
+/// Other names are returned as they are.
+#[must_use]
+pub fn without_copy_suffix(file_name: &str) -> String {
+    let base = file_only(file_name);
+    let stem = strip_one_extension(&base);
+    let extension = &base[stem.len()..];
+    format!("{}{extension}", strip_copy_suffixes(&stem))
+}
+
+/// True when the file name carries a mod id in the dashed convention
+/// (`Name-12604-6-11-1778020881.7z`): name, id, version and timestamp make it
+/// a name no other file is likely to share. A name without one (`mod.zip`) is
+/// not a reliable key.
+#[must_use]
+pub fn carries_a_mod_id(file_name: &str) -> bool {
+    parse_file_name(file_name).nexus_mod_id.is_some()
+}
+
 /// True when `name` is still the file's own label (extension and Windows
 /// ` (3)` suffix aside), so a later layer may replace it.
 #[must_use]
@@ -522,6 +542,35 @@ fn peel_dotted_suffix(stem: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_copy_suffix_goes_and_the_extension_stays() {
+        assert_eq!(
+            without_copy_suffix("SkyUI-12604-6-11-1778020881 (3).7z"),
+            "SkyUI-12604-6-11-1778020881.7z"
+        );
+        assert_eq!(without_copy_suffix("X (2).zip"), "X.zip");
+        assert_eq!(without_copy_suffix("X.zip"), "X.zip");
+        assert_eq!(without_copy_suffix("README (2)"), "README");
+        assert_eq!(
+            without_copy_suffix("Mod (beta).zip"),
+            "Mod (beta).zip",
+            "only a number in parentheses is a copy suffix"
+        );
+        assert_eq!(
+            without_copy_suffix(r"C:\dl\Lux (4).7z"),
+            "Lux.7z",
+            "a path is reduced to its file name"
+        );
+    }
+
+    #[test]
+    fn only_the_dashed_shape_counts_as_a_reliable_name() {
+        assert!(carries_a_mod_id("SkyUI-12604-6-11-1778020881.7z"));
+        assert!(carries_a_mod_id("SkyUI-12604-6-11-1778020881 (2).7z"));
+        assert!(!carries_a_mod_id("mod.zip"));
+        assert!(!carries_a_mod_id("download.7z"));
+    }
 
     #[test]
     fn skyui_nexus_name_with_a_windows_copy_suffix() {

@@ -161,6 +161,13 @@ impl GameAdapter for MinecraftAdapter {
         dependencies::resolve(mods)
     }
 
+    fn download_page(
+        &self,
+        entry_names: &[String],
+    ) -> Option<modlab_core::game_adapter::GameSection> {
+        install::download_page(entry_names)
+    }
+
     fn stage_archive(
         &self,
         data_root: &Path,

@@ -73,7 +73,6 @@ export function Titlebar({
   onOpenWeb,
   onOpenAi,
   onOpenConsole,
-  onOpenSearch,
   webButtonRef,
 }: {
   hideTabs?: boolean;
@@ -87,8 +86,6 @@ export function Titlebar({
   onOpenWeb: () => void;
   onOpenAi: () => void;
   onOpenConsole: () => void;
-  /** Opens the existing command palette (same entry as Ctrl+K). */
-  onOpenSearch: () => void;
   /** Optional ref on the Web tool (legacy anchor; picker lives on Ajouter un mod). */
   webButtonRef?: RefObject<HTMLButtonElement | null>;
 }) {
@@ -149,14 +146,6 @@ export function Titlebar({
           onClick={onOpenConsole}
         >
           <Ico name="term" />
-        </button>
-        <button
-          type="button"
-          className="tb-tool"
-          {...tip("Rechercher", "Ctrl K")}
-          onClick={onOpenSearch}
-        >
-          <Ico name="search" />
         </button>
       </div>
 

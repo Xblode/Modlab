@@ -126,6 +126,10 @@ pub(crate) fn attach_download(
         if let Err(err) = crate::enrich_mod_file(&core, loadout_id, mod_id) {
             eprintln!("[dl] métadonnées non lues après classement : {err}");
         }
+        drop(core);
+        // A capture filed by hand into an instance is a new arrival like any
+        // other: sorted by its content, a pack is installed by itself.
+        crate::pack_install::settle(&app, &state, mod_id, loadout_id);
     });
     Ok(mod_id)
 }

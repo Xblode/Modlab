@@ -23,6 +23,7 @@ export function ActiveInstanceCard({
   running,
   onPlay,
   onShare,
+  onSearch,
   onRename,
   onSetChannel,
   notice,
@@ -33,6 +34,7 @@ export function ActiveInstanceCard({
   running: boolean;
   onPlay: () => void;
   onShare: () => void;
+  onSearch: () => void;
   onRename: (name: string) => void;
   onSetChannel: (channel: Channel) => void;
   /** Why the last launch was refused, or what SKSE's journals said about
@@ -146,6 +148,12 @@ export function ActiveInstanceCard({
             <Ico name={running ? "x" : "play"} className={running ? undefined : "play-glyph"} />
           </span>
           <span className="act-label">{running ? "Arrêter" : "Jouer"}</span>
+        </button>
+        <button className="share-btn" type="button" onClick={onSearch}>
+          <span className="act-lead">
+            <Ico name="search" />
+          </span>
+          <span className="act-label">Recherche</span>
         </button>
         <button className="share-btn" type="button" onClick={onShare}>
           <span className="act-lead">

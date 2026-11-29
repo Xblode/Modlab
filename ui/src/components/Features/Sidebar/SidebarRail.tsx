@@ -4,7 +4,6 @@ import type { SideAct } from "./Sidebar";
 
 const ACTIVITIES = [
   ["explorer", "Explorateur", "layers"],
-  ["search", "Recherche", "search"],
   ["history", "Branches", "branch"],
   ["tools", "Outils", "tool"],
 ] as const;

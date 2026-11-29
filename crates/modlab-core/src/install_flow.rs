@@ -22,7 +22,7 @@ use crate::game_adapter::{
 };
 use crate::instance_root::InstallTarget;
 use crate::progress::ProgressFn;
-use crate::{files, install, loadout, mod_measure, Core};
+use crate::{download_page, files, install, loadout, mod_measure, Core};
 
 /// Where a mod's temporary (unpacked) copy lives: `<data root>/staging/<mod id>`.
 #[must_use]
@@ -264,6 +264,13 @@ impl InstallJob {
             );
         }
         commit_prepared(core, data_root, self.loadout_id, self.mod_id, prepared)?;
+        // Whatever started the install (the button, the automatic cycle), the
+        // line is sorted again from its archive, so an installed pack is never
+        // left on the Mods page.
+        if let Err(err) = download_page::judge_mod(core, self.adapter, self.loadout_id, self.mod_id)
+        {
+            eprintln!("[install] page non mémorisée : {err}");
+        }
         // Sizes and dates only. Archive walks and category resolution wait
         // for the branch hydration the client runs later.
         mod_measure::refresh_one(core, self.mod_id).map_err(|e| e.to_string())
@@ -336,10 +343,16 @@ mod tests {
         let core = Core::open_in_memory().unwrap();
         let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("big.7z");
-        let started =
-            crate::download::begin(&core, "https://example.test/big.7z", "big.7z", &path, lo.id)
-                .unwrap();
+        // `.rar`: a format whose content is not read, so only the size speaks.
+        let path = dir.path().join("big.rar");
+        let started = crate::download::begin(
+            &core,
+            "https://example.test/big.rar",
+            "big.rar",
+            &path,
+            lo.id,
+        )
+        .unwrap();
         // The row says 5 Mo were downloaded; only 1 Mo is on disk.
         crate::download::complete(&core, started.download_id, Some(5 * 1_048_576), None, None)
             .unwrap();
@@ -349,6 +362,39 @@ mod tests {
         assert!(err.contains("incomplète (1.0 Mo sur 5.0 Mo)"), "{err}");
 
         fs::write(&path, vec![0_u8; 5 * 1_048_576]).unwrap();
+        ensure_archive_complete(&core, started.mod_id, &path).unwrap();
+    }
+
+    #[test]
+    fn a_cut_zip_is_refused_even_when_its_recorded_size_is_the_cut_size() {
+        use std::io::Write;
+        let core = Core::open_in_memory().unwrap();
+        let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        writer
+            .start_file("a.bin", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&vec![7_u8; 40_000]).unwrap();
+        writer.finish().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        let cut_size = i64::try_from(fs::metadata(&path).unwrap().len()).unwrap();
+
+        let started = crate::download::begin(
+            &core,
+            "https://example.test/cut.zip",
+            "cut.zip",
+            &path,
+            lo.id,
+        )
+        .unwrap();
+        crate::download::complete(&core, started.download_id, Some(cut_size), None, None).unwrap();
+
+        let err = ensure_archive_complete(&core, started.mod_id, &path).unwrap_err();
+        assert!(err.contains("incomplète ou abîmée"), "{err}");
+        fs::write(&path, &bytes).unwrap();
         ensure_archive_complete(&core, started.mod_id, &path).unwrap();
     }
 

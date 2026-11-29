@@ -6,13 +6,14 @@
 //! shape is what `ui/src/api.ts` (`ModRow`) reads.
 
 use crate::adapter_registry::AdapterRegistry;
+use crate::download_page::{self, Placement};
 use crate::game_adapter::ToolClassifyQuery;
-use crate::loadout::{self, STATUS_DOWNLOADING, STATUS_INSTALLED};
-use crate::{download, mod_meta, Core, Result};
-use serde::Serialize;
+use crate::loadout::{self, STATUS_ARCHIVED, STATUS_DOWNLOADING, STATUS_INSTALLED};
+use crate::{archives, download, mod_meta, Core, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModTableRow {
     pub mod_id: i64,
@@ -74,15 +75,61 @@ pub struct ModTableRow {
     /// Set as soon as a download starts. `None` when it could not be
     /// recovered. Kept after the file is removed.
     pub downloaded_at: Option<String>,
+    /// True while the mod's archive is being checked (its content hash is
+    /// computed). The table shows « Vérification » and offers no install.
+    pub verifying: bool,
+    /// What is wrong with the archive of an archived line, `None` when
+    /// nothing is: `"incomplete"` (cut or unreadable, « à retélécharger ») or
+    /// `"missing"` (« fichier introuvable »). The table offers no install
+    /// for either.
+    pub archive_problem: Option<String>,
+    /// The page the line belongs to: `"mods"` or `"packs"`. The Mods table is
+    /// built without the `"packs"` lines (see [`mod_table`]); the Packs page
+    /// asks for them with [`pack_rows`]. A game decides, through
+    /// `GameAdapter::download_page`: nothing here knows why.
+    pub page: String,
+    /// True on an archived line the game could not sort by its content
+    /// (unknown, mixed, unreadable, cut list, `.rar`): it stays here, not
+    /// installed, and the table says « non classé automatiquement ».
+    pub unclassified: bool,
 }
 
 /// The Mods table of one loadout, in priority order. A game with no
-/// adapter gets its rows with no loader mark.
+/// adapter gets its rows with no loader mark. Lines the game filed under
+/// Packs are not here.
 pub fn mod_table(
     core: &Core,
     registry: &AdapterRegistry,
     loadout_id: i64,
 ) -> Result<Vec<ModTableRow>> {
+    Ok(all_rows(core, registry, loadout_id)?
+        .into_iter()
+        .filter(|row| row.page != PAGE_PACKS)
+        .collect())
+}
+
+/// The lines of one loadout the game filed under Packs, in priority order.
+pub fn pack_rows(
+    core: &Core,
+    registry: &AdapterRegistry,
+    loadout_id: i64,
+) -> Result<Vec<ModTableRow>> {
+    Ok(all_rows(core, registry, loadout_id)?
+        .into_iter()
+        .filter(|row| row.page == PAGE_PACKS)
+        .collect())
+}
+
+const PAGE_PACKS: &str = "packs";
+const PAGE_MODS: &str = "mods";
+
+fn all_rows(core: &Core, registry: &AdapterRegistry, loadout_id: i64) -> Result<Vec<ModTableRow>> {
+    // A line the game has not sorted yet (added by a path that did not say, or
+    // filed before pages existed) is sorted now, once, so a pack is never
+    // listed in Mods whichever way it came in. A cheap lookup when nothing is new.
+    if let Err(err) = download_page::fill_branch(core, registry, loadout_id) {
+        eprintln!("[mods] classement des lignes impossible : {err}");
+    }
     let downloads = download::list(core)?;
     let rows = loadout::entries(core, loadout_id)?;
     let adapter = registry.for_loadout(core, loadout_id)?;
@@ -90,6 +137,9 @@ pub fn mod_table(
     let user_set: HashMap<i64, bool> = mod_meta::category_user_flags(core, &ids)?
         .into_iter()
         .collect();
+    let verifying = archives::verifying_mods(core)?;
+    let problems = archives::problem_flags(core)?;
+    let placements = download_page::placements(core)?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -103,6 +153,14 @@ pub fn mod_table(
                 ))
             });
             let downloading = row.status == STATUS_DOWNLOADING;
+            let placement = placements.get(&row.mod_id).copied();
+            let page = if placement == Some(Placement::Packs) {
+                PAGE_PACKS
+            } else {
+                PAGE_MODS
+            };
+            let unclassified =
+                placement == Some(Placement::Unclassified) && row.status == STATUS_ARCHIVED;
             ModTableRow {
                 mod_id: row.mod_id,
                 name: row.name,
@@ -133,6 +191,12 @@ pub fn mod_table(
                 size_bytes: row.size_bytes,
                 installed_at: if installed { row.installed_at } else { None },
                 downloaded_at: row.downloaded_at,
+                verifying: verifying.contains(&row.mod_id),
+                archive_problem: problems
+                    .get(&row.mod_id)
+                    .map(|state| state.as_str().to_string()),
+                page: page.to_string(),
+                unclassified,
             }
         })
         .collect())

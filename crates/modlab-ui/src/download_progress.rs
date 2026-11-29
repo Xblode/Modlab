@@ -235,6 +235,14 @@ mod platform {
         if url.is_empty() {
             return Ok(());
         }
+        // The size is known from here on: the Core may recognise a file the
+        // library already holds. Cancelling is then the answer to the human's
+        // own click; nothing is fetched and no progress is followed.
+        let announced = read_counts(&operation).ok().and_then(|(_, total)| total);
+        if crate::downloads::on_starting(app, &url, announced) {
+            unsafe { args.SetCancel(true)? };
+            return Ok(());
+        }
         subscribe(app, &operation, url)
     }
 

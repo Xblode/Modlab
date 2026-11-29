@@ -296,9 +296,9 @@ export function RightPanel({
             ) : null}
           </div>
           <IconButton
-            name="x"
+            name="panel-right-close"
             size="sm"
-            title="Fermer le panneau"
+            title="Rétracter le panneau"
             className="rhead-close"
             onClick={onClosePane}
           />

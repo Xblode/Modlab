@@ -39,6 +39,8 @@ windows = { version = "=0.62.2", features = [
     "std",
     "Win32_Foundation",
     "Win32_Security_Cryptography",
+    # Background mode for the archive pass's thread (low CPU and disk priority).
+    "Win32_System_Threading",
 ] }
 
 [dev-dependencies]

@@ -2,13 +2,21 @@ import { useEffect, useRef, useState } from "react";
 import {
   attachDownload,
   finalizeDownload,
+  uninstallMod,
+  onArchivesReconciled,
   onDownloadCaptured,
   onDownloadFailed,
+  onDownloadPlaced,
   onDownloadProgress,
+  onDownloadSkipped,
   onDownloadStarted,
+  onDownloadVerified,
   type CapturedDownload,
   type DownloadFailed,
+  type DownloadPlaced,
+  type DownloadSkipped,
   type DownloadStarted,
+  type DownloadVerified,
   type LoadoutDto,
   type ShellSnapshot,
 } from "../../api";
@@ -26,6 +34,13 @@ import { useDownloads } from "../../hooks/useDownloads";
 import type { BottomTab } from "../../components/Features/Transactions/BottomTab";
 import type { RightPaneState } from "../../components/Features/Inspector/RightPanel";
 import type { TabId } from "../../gameChrome";
+import { PACKS_CHANGED } from "../../hooks/useMinecraftPacks";
+
+/** How long the « installé automatiquement » notice (with Désinstaller) stays. */
+const PACK_NOTICE_MS = 12_000;
+
+/** A pack the Core installed by itself, offered for undo. */
+export type PackNotice = { message: string; modId: number; loadoutId: number };
 
 /** Download events only need SQLite rows — never re-walk archives (Skyrim freeze). */
 const DL_REFRESH = { hydrateMetadata: false } as const;
@@ -70,9 +85,12 @@ export function useDockSpace(params: UseDockSpaceParams) {
   const [txOpen, setTxOpen] = useState(false);
   const [bottomTab, setBottomTab] = useState<BottomTab>("transactions");
   const [downloadsRefreshKey, setDownloadsRefreshKey] = useState(0);
+  const [packNotice, setPackNotice] = useState<PackNotice | null>(null);
   const modByDownload = useRef(new Map<number, TrackedTransfer>());
   const finalizeTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
   const watchdogTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  /** Transfers answered without downloading: their « started » toast must not come after the real one. */
+  const skippedDownloads = useRef(new Set<number>());
   const [liveDownloads, setLiveDownloads] = useState<LiveDownloads>(emptyLiveDownloads);
 
   const activeLoadoutRef = useRef(activeLoadout);
@@ -210,6 +228,7 @@ export function useDockSpace(params: UseDockSpaceParams) {
       await refreshRef.current(event.loadoutId, DL_REFRESH);
       if (activeLoadoutIdRef.current === event.loadoutId) setTabRef.current("mods");
     }
+    if (skippedDownloads.current.delete(event.downloadId)) return;
     setToastRef.current(`Téléchargement de « ${event.displayName} »…`);
   }
 
@@ -224,6 +243,98 @@ export function useDockSpace(params: UseDockSpaceParams) {
         ? `« ${event.fileName} » : ${detail}`
         : `« ${event.fileName} » : téléchargement interrompu.`,
     );
+  }
+
+  /**
+   * The Core finished checking a file's content. The row leaves « Vérification »;
+   * a copy of a file already on file went to the internal trash, which is said.
+   */
+  async function showVerified(event: DownloadVerified) {
+    setDownloadsRefreshKey((k) => k + 1);
+    if (event.loadoutId != null && activeLoadoutIdRef.current === event.loadoutId) {
+      await refreshRef.current(event.loadoutId, DL_REFRESH);
+    }
+    if (event.message) {
+      setToastRef.current(event.message);
+    } else if (event.outcome === "merged") {
+      setToastRef.current(
+        `« ${event.fileName} » est déjà dans ta bibliothèque : le doublon est à la corbeille.`,
+      );
+    }
+  }
+
+  /**
+   * The Core's background pass over the archives already on disk changed
+   * something (hashes, duplicates, cut or missing files, stale downloads):
+   * read the active instance again. Nothing is shown.
+   */
+  async function showReconciled() {
+    setDownloadsRefreshKey((k) => k + 1);
+    const loadoutId = activeLoadoutIdRef.current;
+    if (loadoutId != null) await refreshRef.current(loadoutId, DL_REFRESH);
+  }
+
+  /**
+   * A finished download was sorted by its content. A pack the Core installed
+   * by itself is announced with a « Désinstaller » button; anything the game
+   * could not sort stays in Mods and says so.
+   */
+  async function showPlaced(event: DownloadPlaced) {
+    if (event.outcome === "mods") return;
+    setDownloadsRefreshKey((k) => k + 1);
+    if (activeLoadoutIdRef.current === event.loadoutId) {
+      await refreshRef.current(event.loadoutId, DL_REFRESH);
+    }
+    window.dispatchEvent(new Event(PACKS_CHANGED));
+    if (event.outcome === "installed") {
+      setPackNotice({
+        message: event.message ?? `« ${event.fileName} » installé automatiquement.`,
+        modId: event.modId,
+        loadoutId: event.loadoutId,
+      });
+    } else if (event.outcome === "failed") {
+      setToastRef.current(event.message ?? `« ${event.fileName} » : installation automatique impossible.`);
+    } else {
+      setToastRef.current(`« ${event.fileName} » : non classé automatiquement, laissé dans Mods.`);
+    }
+  }
+
+  /** « Désinstaller » on the notice: back to the archive, nothing deleted. */
+  async function undoPackNotice() {
+    const notice = packNotice;
+    setPackNotice(null);
+    if (!notice) return;
+    try {
+      await uninstallMod(notice.modId, notice.loadoutId);
+      if (activeLoadoutIdRef.current === notice.loadoutId) {
+        await refreshRef.current(notice.loadoutId, DL_REFRESH);
+      }
+      window.dispatchEvent(new Event(PACKS_CHANGED));
+      setToastRef.current("Pack désinstallé : il est revenu à l’archive.");
+    } catch (e) {
+      setErrorRef.current(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  useEffect(() => {
+    if (packNotice == null) return;
+    const timer = window.setTimeout(() => setPackNotice(null), PACK_NOTICE_MS);
+    return () => window.clearTimeout(timer);
+  }, [packNotice]);
+
+  /**
+   * A click answered without downloading (the Core already holds the file).
+   * The row `download://started` showed is gone: forget the transfer so no
+   * watchdog reports it as lost, refresh, and say what happened.
+   */
+  async function showSkipped(event: DownloadSkipped) {
+    skippedDownloads.current.add(event.downloadId);
+    forgetTransfer(event.fileName, event.loadoutId, event.downloadId);
+    setDownloadsRefreshKey((k) => k + 1);
+    if (activeLoadoutIdRef.current === event.loadoutId) {
+      await refreshRef.current(event.loadoutId, DL_REFRESH);
+    }
+    setToastRef.current(event.message);
   }
 
   async function fileCapture(event: CapturedDownload) {
@@ -307,6 +418,18 @@ export function useDockSpace(params: UseDockSpaceParams) {
         forgetTransfer(e.fileName, e.loadoutId);
         void showDownloadFailed(e);
       }),
+      onDownloadVerified((e) => {
+        void showVerified(e);
+      }),
+      onDownloadSkipped((e) => {
+        void showSkipped(e);
+      }),
+      onDownloadPlaced((e) => {
+        void showPlaced(e);
+      }),
+      onArchivesReconciled(() => {
+        void showReconciled();
+      }),
     ]).then((offs) => {
       if (cancelled) offs.forEach((off) => off());
       else unlistens = offs;
@@ -332,5 +455,7 @@ export function useDockSpace(params: UseDockSpaceParams) {
     txs,
     refreshTxs,
     downloads,
+    packNotice,
+    undoPackNotice,
   };
 }
