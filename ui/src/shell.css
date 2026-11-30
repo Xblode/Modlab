@@ -389,7 +389,6 @@
   .tab .x{ width:20px; height:20px; display:grid; place-items:center; border-radius:4px; color:var(--t3); opacity:0; margin-right:-4px; }
   .tab:hover .x, .tab[aria-selected="true"] .x{ opacity:1; }
   .tab .x:hover{ background:var(--c4); color:var(--t1); }
-  .tab-sep{ flex:none; align-self:center; width:1px; height:16px; margin:0 6px; background:var(--line2); }
   .tab .cnt{ font-size:var(--fs-xs); padding:0; border-radius:4px; color:var(--t3); font-variant-numeric:tabular-nums; }
   .tab .cnt.bad{ padding:0 4px; background:color-mix(in srgb,var(--danger) 22%,transparent); color:var(--danger); }
   .tab .cnt.warn{ padding:0 4px; background:color-mix(in srgb,var(--warn) 22%,transparent); color:var(--warn); }
@@ -488,6 +487,9 @@
   .row .grip{ touch-action:none; }
   .row .grip.locked{ cursor:not-allowed; }
   .row:hover .grip.locked, .row:focus-visible .grip.locked{ opacity:.35; }
+  /* Packs table: the pack's icon where the Mods table has its drag handle — no handle, no grab cursor. */
+  .row .pack-ico{ justify-content:center; padding:0 2px; color:var(--t3); cursor:default; }
+  .pack-folder-grid .row .src{ justify-content:flex-end; }
   .row.dragging > div{ opacity:.45; }
   .virt-grid .drop-line{ position:absolute; top:-1px; left:0; right:0; height:2px; background:var(--accent); z-index:3; pointer-events:none; }
   .virt-grid .drop-line::before{ content:""; position:absolute; left:0; top:-3px; width:8px; height:8px; border-radius:50%; background:var(--accent); }
@@ -796,6 +798,11 @@
   .ghero{ position:relative; padding:24px 24px 20px; border-bottom:1px solid var(--line); background:var(--c2); container-type:inline-size; }
   .ghero h1{ margin:0; font-size:var(--fs-2xl); font-weight:600; line-height:1.2; display:flex; align-items:center; min-width:0; }
   .ghero h1 .fade{ flex:1; }
+  /* In-place rename: the title's own type, a visible field one column of the fact grid wide
+     (half the width minus half the 24px gap). The negative margin keeps the text where the title was. */
+  .ghero-name-input{ flex:0 0 calc((100% - 24px) / 2); min-width:0; box-sizing:border-box; margin:-1px 0 -1px -9px; padding:0 8px; border:1px solid var(--line2); border-radius:var(--r-ctl); outline:none; background:transparent; color:inherit; font:inherit; line-height:inherit; letter-spacing:inherit; }
+  .ghero-name-input:focus{ border-color:var(--sel-line); }
+  .ghero-name-input[aria-invalid="true"]{ border-color:var(--danger); }
   .game-facts{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:24px; row-gap:0; margin:16px 0 0; }
   .game-fact{ display:grid; grid-template-columns:160px minmax(0,1fr); column-gap:12px; align-items:center; min-height:var(--row); min-width:0; }
   .game-fact dt{ display:flex; align-items:center; gap:8px; min-width:0; margin:0; color:var(--t3); font-size:var(--fs-md); font-weight:400; }
@@ -1280,13 +1287,25 @@
     left:-4px;
     right:-4px;
   }
-  .col-resize:hover,
-  .col-resize:active{ background:var(--sel-line); }
-  /* Right column only. Hit strip only — no visible grip. No full-height line. */
-  /* Above .utility-card / .side-drawer (z-index 6) so the strip stays hittable. */
+  /* The visible trait: 2px, only on hover or drag, laid exactly over the panel's 1px border
+     and one pixel further toward the centre. Left handle (4px, right of .side whose border-right
+     ends at the handle's left edge): left:-1px. Right handle (4px, left of .utility-card whose
+     border-left starts at the handle's right edge): left:3px. */
+  .col-resize::after{
+    content:"";
+    position:absolute;
+    top:0;
+    bottom:0;
+    left:-1px;
+    width:2px;
+    background:transparent;
+    pointer-events:none;
+  }
+  .col-resize:hover::after,
+  .col-resize:active::after{ background:var(--sel-line); }
+  /* Right column: above .utility-card / .side-drawer (z-index 6) so the strip stays hittable. */
   .col-resize-utility{ z-index:7; }
-  .col-resize.col-resize-utility:hover,
-  .col-resize.col-resize-utility:active{ background:transparent; }
+  .col-resize-utility::after{ left:3px; }
   .col-resize-utility::before{
     left:0;
     right:auto;
@@ -1354,6 +1373,9 @@
     }
     .shell-root > .side + .col-resize{ left:calc(var(--sb, 280px) - 4px); }
     .shell-row > .col-resize:has(+ .utility-col){ right:calc(var(--utility, 320px) - 4px); }
+    /* Handles are absolute here and sit on the other side of their border: swap the trait. */
+    .shell-root > .col-resize::after{ left:3px; }
+    .shell-row > .col-resize-utility::after{ left:-1px; }
     /* Hit strip flush on the column left. */
     .shell-row > .col-resize-utility::before{ left:-4px; width:24px; }
   }

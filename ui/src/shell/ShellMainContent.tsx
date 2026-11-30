@@ -66,6 +66,7 @@ export type ShellMainContentProps = {
   onReassign: (row: ModRow, toLoadoutId: number) => void;
   onRenameMod: (row: ModRow, name: string) => void;
   onDeleteMod: (row: ModRow) => void;
+  otherBranchesOf: (row: ModRow) => Promise<string[]>;
   onUninstallMod: (row: ModRow) => void;
   onRevealFolder: (row: ModRow) => void;
   onRevealArchive: (row: ModRow) => void;
@@ -98,6 +99,7 @@ function pageForTab(props: ShellMainContentProps): ReactNode {
     onReassign,
     onRenameMod,
     onDeleteMod,
+    otherBranchesOf,
     onUninstallMod,
     onRevealFolder,
     onRevealArchive,
@@ -132,6 +134,7 @@ function pageForTab(props: ShellMainContentProps): ReactNode {
           onReassign={(row, toLoadoutId) => void onReassign(row, toLoadoutId)}
           onRename={(row, name) => void onRenameMod(row, name)}
           onDelete={(row) => void onDeleteMod(row)}
+          otherBranchesOf={otherBranchesOf}
           onUninstall={(row) => void onUninstallMod(row)}
           onRevealFolder={onRevealFolder}
           onRevealArchive={onRevealArchive}
@@ -190,7 +193,6 @@ export function ShellMainContent(props: ShellMainContentProps) {
     currentTab,
     activeGame,
     gameInstances,
-    activeLoadout,
     catalog,
   } = props;
 
@@ -233,7 +235,6 @@ export function ShellMainContent(props: ShellMainContentProps) {
       <DashboardPage
         game={activeGame}
         loadouts={gameInstances}
-        loadoutId={activeLoadout?.gameId === activeGame.id ? activeLoadout.id : null}
         onUnwired={onUnwired}
       />
     );

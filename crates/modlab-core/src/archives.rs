@@ -12,8 +12,8 @@
 //! - `state`: [`ArchiveState`]. `ready` the file is on disk and whole,
 //!   `missing` it is not there, `incomplete` a transfer is running or was cut,
 //!   `hashing` the file just landed and its content hash is being computed
-//!   (the mod cannot be installed meanwhile), `trashed` kept for the day files
-//!   go to the internal trash.
+//!   (the mod cannot be installed meanwhile), `trashed` the file went to the
+//!   internal trash (see [`trash_archive`]) and `trashed_to` remembers where.
 //! - `hash`: BLAKE3 of the content (`store::hash_file`). Filled when a
 //!   download finishes (see [`verify`]); a file that was already on disk has
 //!   none until the background pass computes it ([`run_pass`], see
@@ -41,6 +41,7 @@ mod reconcile;
 mod verify;
 pub use known::{decide_before_download, find_known, KnownArchive, PreDownload};
 pub use reconcile::{run_pass, Control, MergedPair, Report};
+pub(crate) use verify::in_sql_transaction;
 pub use verify::{
     compute_hash, compute_hash_until, finish_verification, plan_verification, trash_duplicate_file,
     verify, Hashed, RetiredLine, TrashOutcome, Verdict, VerifyJob,
@@ -59,7 +60,9 @@ pub enum ArchiveState {
     /// The file landed and its hash is being computed. Transient: a row never
     /// stays here (see [`verify`]), and the mod it serves cannot be installed.
     Hashing,
-    /// Moved to the internal trash. Nothing writes this state yet.
+    /// Moved to the internal trash by [`trash_archive`] (Supprimer, once no
+    /// instance uses the archive any more). `path` still names where the file
+    /// was, [`Archive::trashed_to`] where it is now.
     Trashed,
 }
 
@@ -100,9 +103,13 @@ pub struct Archive {
     pub file_name: String,
     pub state: ArchiveState,
     pub first_seen_at: String,
+    /// Where the file sits in the internal trash. Set only while the state is
+    /// `trashed`.
+    pub trashed_to: Option<PathBuf>,
 }
 
-const COLUMNS: &str = "id, hash, size_bytes, path, path_key, file_name, state, first_seen_at";
+const COLUMNS: &str =
+    "id, hash, size_bytes, path, path_key, file_name, state, first_seen_at, trashed_to";
 
 fn read_archive(row: &rusqlite::Row<'_>) -> rusqlite::Result<Archive> {
     let state: String = row.get(6)?;
@@ -123,6 +130,7 @@ fn read_archive(row: &rusqlite::Row<'_>) -> rusqlite::Result<Archive> {
         file_name: row.get(5)?,
         state,
         first_seen_at: row.get(7)?,
+        trashed_to: row.get::<_, Option<String>>(8)?.map(PathBuf::from),
     })
 }
 
@@ -221,8 +229,9 @@ fn clear_hash(core: &Core, id: i64) -> Result<()> {
 /// On a row that already exists, a `missing` or `incomplete` state is
 /// re-read from the disk (this is how a finished transfer becomes `ready`);
 /// a `ready` row keeps its state and only gains a size it lacked; a
-/// `hashing` or `trashed` row is left alone. A `missing` or `incomplete` row
-/// that finds its file again loses its hash (the bytes may differ now).
+/// `hashing` row is left alone. A `missing`, `incomplete` or `trashed` row
+/// that finds its file again loses its hash (the bytes may differ now) and
+/// becomes `ready`; a `trashed` row whose file is not back stays `trashed`.
 /// Never reads file bytes.
 pub fn register(core: &Core, path: &Path, file_name: &str, size: Option<i64>) -> Result<i64> {
     let key = path_key(path);
@@ -261,7 +270,20 @@ pub fn register(core: &Core, path: &Path, file_name: &str, size: Option<i64>) ->
                 }
             }
         }
-        ArchiveState::Hashing | ArchiveState::Trashed => {}
+        ArchiveState::Trashed => {
+            // The same file name was downloaded again after the archive went
+            // to the trash: what counts is the file now on the path. The row
+            // is read again from the disk like a `missing` one, and its hash
+            // is not trusted (the bytes may differ). The copy in the trash
+            // stays there.
+            if let Some(len) = on_disk {
+                set_state_and_size(core, id, ArchiveState::Ready, Some(len))?;
+                clear_hash(core, id)?;
+                core.db
+                    .execute("UPDATE archive SET trashed_to = NULL WHERE id = ?1", [id])?;
+            }
+        }
+        ArchiveState::Hashing => {}
     }
     Ok(id)
 }
@@ -497,7 +519,8 @@ pub fn for_mod(core: &Core, mod_id: i64) -> Result<Option<Archive>> {
     core.db
         .query_row(
             "SELECT archive.id, archive.hash, archive.size_bytes, archive.path, \
-                    archive.path_key, archive.file_name, archive.state, archive.first_seen_at \
+                    archive.path_key, archive.file_name, archive.state, archive.first_seen_at, \
+                    archive.trashed_to \
              FROM mod_ JOIN archive ON archive.id = mod_.archive_id \
              WHERE mod_.id = ?1",
             [mod_id],
@@ -611,6 +634,9 @@ pub fn ensure_file_usable(core: &Core, mod_id: i64, name: &str, path: &Path) -> 
         ArchiveState::Incomplete => Err(CoreError::Message(format!(
             "« {name} » : l'archive est incomplète ou abîmée, elle ne peut pas être installée. Retélécharge-la."
         ))),
+        ArchiveState::Trashed if disk_size(path).is_none() => Err(CoreError::Message(format!(
+            "« {name} » : l'archive est dans la corbeille de ModLab. Retélécharge-la."
+        ))),
         ArchiveState::Missing if disk_size(path).is_none() => {
             Err(CoreError::Message(format!(
                 "« {name} » : le fichier de l'archive est introuvable ({}). Retélécharge-la ou remets le fichier à sa place.",
@@ -622,12 +648,13 @@ pub fn ensure_file_usable(core: &Core, mod_id: i64, name: &str, path: &Path) -> 
 }
 
 /// How an archive line should be flagged in the Mods table: `Some("incomplete")`
-/// (« à retélécharger »), `Some("missing")` (« fichier introuvable »), or
-/// `None`. Only the mods that are archived and can be installed carry a flag;
+/// (« à retélécharger »), `Some("missing")` (« fichier introuvable »),
+/// `Some("trashed")` (the archive went to the trash because another instance's
+/// Supprimer was the last to use it: « à retélécharger » too), or `None`. Only the mods that are archived and can be installed carry a flag;
 /// an installed mod does not need its archive to work.
 pub fn problem_flags(core: &Core) -> Result<HashMap<i64, ArchiveState>> {
     let mut stmt = core.db.prepare(
-        "SELECT mod_.id, archive.state FROM mod_ JOIN archive ON archive.id = mod_.archive_id          WHERE mod_.status = 'archived' AND archive.state IN ('incomplete', 'missing')",
+        "SELECT mod_.id, archive.state FROM mod_ JOIN archive ON archive.id = mod_.archive_id          WHERE mod_.status = 'archived' AND archive.state IN ('incomplete', 'missing', 'trashed')",
     )?;
     let rows = stmt
         .query_map([], |row| {
@@ -676,15 +703,17 @@ pub(crate) fn recover_interrupted(core: &Core) -> Result<usize> {
 /// points at it, that mod not soft-deleted, and still listed in one of the
 /// instance's branches. A soft-deleted mod does not count. An instance that
 /// sits in the trash does count: bringing it back must find its archives.
+/// A branch that belongs to no instance (`instance_id` empty, an old row)
+/// still counts: it stands for itself, as the negative of its own id, so an
+/// archive it uses is never taken for unused.
 pub fn instances_using(core: &Core, archive_id: i64) -> Result<Vec<i64>> {
     let mut stmt = core.db.prepare(
-        "SELECT DISTINCT instance.id \
+        "SELECT DISTINCT COALESCE(loadout.instance_id, -loadout.id) AS owner \
          FROM mod_ \
          JOIN loadout_entry ON loadout_entry.mod_id = mod_.id \
          JOIN loadout ON loadout.id = loadout_entry.loadout_id \
-         JOIN instance ON instance.id = loadout.instance_id \
          WHERE mod_.archive_id = ?1 AND mod_.deleted_at IS NULL \
-         ORDER BY instance.id",
+         ORDER BY owner",
     )?;
     let ids = stmt
         .query_map([archive_id], |row| row.get::<_, i64>(0))?
@@ -739,6 +768,36 @@ pub fn discard_if_unused(core: &Core, archive_id: i64) -> Result<bool> {
         [archive_id],
     )?;
     Ok(dropped > 0)
+}
+
+/// Record that an archive's file went to the internal trash, at `trashed_to`.
+/// The row stays (with its hash and its `path`, the place the file came from)
+/// and the state becomes `trashed`. The caller has already moved the file, in
+/// the same unit of work (see [`crate::mod_lifecycle`]). Refused for a row
+/// that is being hashed or is already trashed. Never touches the disk.
+pub fn trash_archive(core: &Core, archive_id: i64, trashed_to: &Path) -> Result<()> {
+    let changed = core.db.execute(
+        "UPDATE archive SET state = 'trashed', trashed_to = ?1 \
+         WHERE id = ?2 AND state IN ('ready', 'missing', 'incomplete')",
+        (trashed_to.display().to_string(), archive_id),
+    )?;
+    if changed == 0 {
+        return Err(CoreError::Message(format!(
+            "l'archive {archive_id} ne peut pas passer à la corbeille (introuvable, en vérification ou déjà à la corbeille)"
+        )));
+    }
+    Ok(())
+}
+
+/// Undo [`trash_archive`] after a failure further on: the row gets back the
+/// state it had and forgets the trash location. A row that is not `trashed`
+/// is left alone. Never touches the disk.
+pub fn untrash_archive(core: &Core, archive_id: i64, previous: ArchiveState) -> Result<()> {
+    core.db.execute(
+        "UPDATE archive SET state = ?1, trashed_to = NULL WHERE id = ?2 AND state = 'trashed'",
+        (previous.as_str(), archive_id),
+    )?;
+    Ok(())
 }
 
 /// What the start-up pass did.

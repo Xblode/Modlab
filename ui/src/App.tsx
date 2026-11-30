@@ -429,6 +429,7 @@ export default function App() {
           onToggleFavorite={onFavorite}
           onPickLoadout={(id) => nav.openInstance(id, "mods")}
           onPickGame={nav.pickGame}
+          gamePageId={nav.currentTab === "dashboard" ? (session.activeGame?.id ?? null) : null}
           onToggleExpanded={(id) => setExpanded((current) => toggleExpandedGame(current, id))}
           onAddGame={() => instance.unwired("Ajouter un jeu")}
           onPlay={() => void instance.play()}
@@ -643,6 +644,7 @@ export default function App() {
         onReassign={mods.reassignModTo}
         onRenameMod={mods.renameModRow}
         onDeleteMod={mods.deleteModRow}
+        otherBranchesOf={mods.otherBranchesOf}
         onUninstallMod={mods.uninstallModRow}
         onRevealFolder={mods.revealModFolder}
         onRevealArchive={mods.revealModArchive}

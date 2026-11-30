@@ -155,10 +155,12 @@ export type ModRow = {
   /**
    * What is wrong with the archive of an archived line, `null` when nothing is.
    * `incomplete`: the file is cut or unreadable (État « À retélécharger »).
-   * `missing`: the file is not there (État « Fichier introuvable »). Neither
-   * can be installed.
+   * `missing`: the file is not there (État « Fichier introuvable »).
+   * `trashed`: the archive went to ModLab's trash when another instance's
+   * Supprimer was the last to use it (État « À retélécharger »). None of the
+   * three can be installed.
    */
-  archiveProblem: "incomplete" | "missing" | null;
+  archiveProblem: "incomplete" | "missing" | "trashed" | null;
   /**
    * The page the line belongs to. The Mods table only ever receives `mods`;
    * lines the game filed under Packs (`packs`) come from `getMinecraftPacks`.
@@ -615,14 +617,26 @@ export async function renameMod(
 }
 
 /**
- * Soft-delete from the table. Minecraft also removes the jar from the
- * instance `mods/` (`.jar` / `.jar.disabled` → data-root trash). Skyrim
- * leaves managed folders alone (see `download::remove` / `delete_mod`).
+ * Supprimer, the same for every game: the installed files go to ModLab's
+ * trash and the line leaves the table (the sheet and link stay in the
+ * library); the archive goes to the trash too unless another instance still
+ * uses it (see `mod_lifecycle::remove` / `delete_mod`).
  */
 export async function deleteMod(modId: number, loadoutId: number): Promise<ModRow[]> {
   if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<ModRow[]>("delete_mod", { modId, loadoutId });
+}
+
+/**
+ * The other branches (labels, with "(instance X)" for another instance) that
+ * still list the mod; empty when this branch is the last. Read before
+ * Supprimer so the confirmation can say where the mod stays.
+ */
+export async function modOtherBranches(modId: number, loadoutId: number): Promise<string[]> {
+  if (!isTauri()) return [];
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string[]>("mod_other_branches", { modId, loadoutId });
 }
 
 /** Revert an installed mod back to its archive — the extracted copy is
@@ -1626,7 +1640,7 @@ export async function getGamePathSlots(gameId: string): Promise<GamePathSlot[]> 
   return invoke<GamePathSlot[]>("game_path_slots", { gameId });
 }
 
-export type GamePathId = "game_dir" | "mods_dir" | "downloads_dir" | "config_dir";
+export type GamePathId = "game_dir" | "mods_dir" | "downloads_dir" | "config_dir" | "instances_dir";
 
 /** Badge source for `ManagedPath`. A built-in folder is `default`, not `detected`. */
 export type GamePathOrigin = "detected" | "override" | "default" | "missing";
@@ -1684,6 +1698,8 @@ export type GamePaths = {
   iniFiles: GameIniFile[];
   /** Launcher folder, shown when installs go to a per-instance directory. */
   referenceDir: ManagedPath | null;
+  /** Folder holding every instance of the game (per-instance games only). Read-only. */
+  instancesDir: ManagedPath | null;
 };
 
 /**
@@ -2570,6 +2586,13 @@ function previewGamePaths(gameId: string): GamePaths {
         "detected",
         { via: "gamePathOverride", slotId: "root" },
       ),
+      instancesDir: previewManagedPath(
+        "instances_dir",
+        "Dossier des instances",
+        "F:\ModLab\instances\minecraft",
+        "default",
+        null,
+      ),
     };
   }
   const root = "C:\\Steam\\Skyrim Special Edition";
@@ -2606,6 +2629,7 @@ function previewGamePaths(gameId: string): GamePaths {
       },
     ],
     referenceDir: null,
+    instancesDir: null,
   };
 }
 

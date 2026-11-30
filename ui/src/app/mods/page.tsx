@@ -31,6 +31,7 @@ export default function ModsPage({
   onReassign,
   onRename,
   onDelete,
+  otherBranchesOf,
   onUninstall,
   onRevealFolder,
   onRevealArchive,
@@ -65,6 +66,7 @@ export default function ModsPage({
   onImportSource: () => void;
   onRename: (row: ModRow, name: string) => void;
   onDelete: (row: ModRow) => void;
+  otherBranchesOf: (row: ModRow) => Promise<string[]>;
   onUninstall: (row: ModRow) => void;
   onRevealFolder: (row: ModRow) => void;
   onRevealArchive: (row: ModRow) => void;
@@ -137,6 +139,7 @@ export default function ModsPage({
       dependencies={dependencies}
       onRename={onRename}
       onDelete={onDelete}
+      otherBranchesOf={otherBranchesOf}
       onUninstall={onUninstall}
       onRevealFolder={onRevealFolder}
       onRevealArchive={onRevealArchive}

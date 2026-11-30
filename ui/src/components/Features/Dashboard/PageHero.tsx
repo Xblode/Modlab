@@ -1,4 +1,4 @@
-import { useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { useRef, useState, type ReactNode, type RefObject } from "react";
 import { Ico } from "../../../Ico";
 import { PopoverMenu, PopoverMenuItem, PopoverMenuSep } from "../../ui";
 
@@ -38,22 +38,6 @@ type Props = {
    * saves, Échap cancels, an empty name is refused). */
   onRename?: (name: string) => void;
   children?: ReactNode;
-};
-
-/** The input takes the title's own type so nothing moves when it opens. */
-const NAME_INPUT_STYLE: CSSProperties = {
-  flex: 1,
-  minWidth: 0,
-  margin: 0,
-  padding: "0 14px 0 0",
-  border: 0,
-  borderRadius: 0,
-  outline: "none",
-  background: "transparent",
-  color: "inherit",
-  font: "inherit",
-  lineHeight: "inherit",
-  letterSpacing: "inherit",
 };
 
 /**
@@ -105,10 +89,7 @@ export function PageHero({ name, facts, onRename, children }: Props) {
       <h1>
         {onRename && renaming ? (
           <input
-            style={{
-              ...NAME_INPUT_STYLE,
-              boxShadow: invalid ? "0 1px 0 var(--danger)" : "0 1px 0 var(--sel-line)",
-            }}
+            className="ghero-name-input"
             autoFocus
             maxLength={100}
             value={draft}
@@ -119,7 +100,11 @@ export function PageHero({ name, facts, onRename, children }: Props) {
               setDraft(e.target.value);
               setInvalid(false);
             }}
-            onFocus={(e) => e.currentTarget.select()}
+            onFocus={(e) => {
+              // Caret at the end of the name, nothing selected.
+              const end = e.currentTarget.value.length;
+              e.currentTarget.setSelectionRange(end, end);
+            }}
             onKeyDown={(e) => {
               e.stopPropagation();
               if (e.key === "Enter") {

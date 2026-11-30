@@ -39,6 +39,10 @@ use std::time::{Duration, SystemTime};
 #[allow(unused_imports)]
 use tauri::{Emitter, Manager, State};
 
+/// Activer / Désactiver. Same Core orchestration for every game
+/// (`mod_lifecycle::set_enabled`); the host keeps what only it knows: the
+/// mod's busy claim, a running Minecraft session, and the SKSE copy in the
+/// game folder (guard → Core → commit).
 #[tauri::command]
 pub(crate) fn set_mod_enabled(
     state: State<AppState>,
@@ -46,30 +50,34 @@ pub(crate) fn set_mod_enabled(
     mod_id: i64,
     enabled: bool,
 ) -> Result<Vec<ModRowDto>, String> {
+    run_set_enabled(&state, loadout_id, mod_id, enabled)
+}
+
+/// The body of `set_mod_enabled`, without the Tauri wrapper.
+pub(crate) fn run_set_enabled(
+    state: &AppState,
+    loadout_id: i64,
+    mod_id: i64,
+    enabled: bool,
+) -> Result<Vec<ModRowDto>, String> {
+    let _busy = state.claim_mod(mod_id)?;
     let core = state.core.lock().map_err(|e| e.to_string())?;
-    let game_id = loadout::list(&core)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|l| l.id == loadout_id)
-        .map(|l| l.game_id);
-    if game_id.as_deref() == Some(MinecraftAdapter.id()) {
-        // Renaming a jar under a running JVM fails on Windows; refuse early.
-        if state.game_running.load(Ordering::SeqCst) {
-            return Err(
-                "Une partie est en cours : les mods ne peuvent pas être activés ou désactivés avant sa fin."
-                    .into(),
-            );
-        }
-        // Minecraft: `foo.jar` ↔ `foo.jar.disabled` in the instance mods/, then DB.
-        modlab_game_minecraft::instance::set_mod_enabled(&core, loadout_id, mod_id, enabled)?;
-    } else {
-        // Disk under RAII guard; commit only after the Plan DB succeeds so a
-        // failed set_enabled never leaves the install root out of sync.
-        let mut guard = sync_engine_mod_direct_install(&core, &state, loadout_id, mod_id, enabled)?;
-        loadout::set_enabled(&core, loadout_id, mod_id, enabled).map_err(|e| e.to_string())?;
-        if let Some(g) = guard.as_mut() {
-            g.commit();
-        }
+    // Renaming a jar under a running JVM fails on Windows; refuse early.
+    refuse_during_minecraft_session(&core, state, loadout_id, "activés ou désactivés")?;
+    // Disk under RAII guard; commit only after the Core succeeds so a failed
+    // set_enabled never leaves the install root out of sync.
+    let mut guard = sync_engine_mod_direct_install(&core, state, loadout_id, mod_id, enabled)?;
+    modlab_core::mod_lifecycle::set_enabled(
+        &core,
+        registry(),
+        &state.data_root,
+        loadout_id,
+        mod_id,
+        enabled,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(g) = guard.as_mut() {
+        g.commit();
     }
     entries_dto(&core, loadout_id)
 }
@@ -312,47 +320,98 @@ pub(crate) fn refresh_mod_metadata(
     entries_dto(&core, loadout_id)
 }
 
-/// Soft-delete the mod from every loadout table. Minecraft also moves the
-/// jar out of the instance `mods/` (`.jar` or `.jar.disabled`) into the
-/// data-root trash. Skyrim stays soft-delete-only — managed folders are not
-/// deleted here (USVFS / internal trash on uninstall is a separate path).
+/// Supprimer: the mod and, once no instance uses it, its archive. The installed
+/// files and the archive go to the data root's trash (never deleted); the line
+/// is hidden but its sheet and link stay in the library. Same Core
+/// orchestration for every game (`mod_lifecycle::remove`).
+/// Runs off the UI thread; the database lock is held for the whole call.
 #[tauri::command]
-pub(crate) fn delete_mod(
-    state: State<AppState>,
+pub(crate) async fn delete_mod(
+    app: tauri::AppHandle,
     mod_id: i64,
     loadout_id: i64,
 ) -> Result<Vec<ModRowDto>, String> {
+    off_ui(move || {
+        let state = app.state::<AppState>();
+        run_delete(&state, mod_id, loadout_id)
+    })
+    .await
+}
+
+/// The body of `delete_mod`, without the Tauri wrapper. The host keeps what
+/// only it knows: the mod's busy claim, a running Minecraft session, and the
+/// SKSE copy in the game folder (taken out before the Core moves the mod's
+/// folder, put back if the Core fails).
+pub(crate) fn run_delete(
+    state: &AppState,
+    mod_id: i64,
+    loadout_id: i64,
+) -> Result<Vec<ModRowDto>, String> {
+    let _busy = state.claim_mod(mod_id)?;
     let core = state.core.lock().map_err(|e| e.to_string())?;
-    let game_id = loadout::list(&core)
+    refuse_during_minecraft_session(&core, state, loadout_id, "supprimés")?;
+    // Another branch that still lists the mod keeps it installed: only this
+    // branch's entry goes, so SKSE's copy in the game folder must stay.
+    let shared = !modlab_core::mod_lifecycle::branches_also_listing(&core, loadout_id, mod_id)
         .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|l| l.id == loadout_id)
-        .map(|l| l.game_id);
-    if game_id.as_deref() == Some(MinecraftAdapter.id()) {
-        if state.game_running.load(Ordering::SeqCst) {
-            return Err(
-                "Une partie est en cours : les mods ne peuvent pas être supprimés avant sa fin."
-                    .into(),
-            );
-        }
-        modlab_game_minecraft::instance::remove_mod(&core, &state.data_root, loadout_id, mod_id)?;
+        .is_empty();
+    let mut engine_guard = if shared {
+        None
     } else {
-        // Disk under guard; commit only after the Plan DB soft-delete succeeds.
-        let mut guard = sync_engine_mod_direct_install(&core, &state, loadout_id, mod_id, false)?;
-        download::remove(&core, mod_id).map_err(|e| e.to_string())?;
-        if let Some(g) = guard.as_mut() {
-            g.commit();
-        }
+        sync_engine_mod_direct_install(&core, state, loadout_id, mod_id, false)?
+    };
+    modlab_core::mod_lifecycle::remove(&core, registry(), &state.data_root, loadout_id, mod_id)
+        .map_err(|e| e.to_string())?;
+    // engine_guard drops without commit on the error above → SKSE restored.
+    if let Some(g) = engine_guard.as_mut() {
+        g.commit();
     }
     entries_dto(&core, loadout_id)
 }
 
-/// Revert an installed mod to its archive. The extracted copy is moved to
-/// the data root's trash — it is not deleted. The archive itself is never
-/// touched. If the database update fails, the folder is put back.
+/// The other branches that still list the mod (labels, empty when this branch
+/// is the last): lets the UI say where the mod stays before Supprimer.
+#[tauri::command]
+pub(crate) fn mod_other_branches(
+    state: State<AppState>,
+    mod_id: i64,
+    loadout_id: i64,
+) -> Result<Vec<String>, String> {
+    let core = state.core.lock().map_err(|e| e.to_string())?;
+    modlab_core::mod_lifecycle::other_branch_labels(&core, loadout_id, mod_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Minecraft holds its jars open while a session runs: moving them then
+/// fails or corrupts the run. Skyrim is unchanged (to be discussed).
+fn refuse_during_minecraft_session(
+    core: &Core,
+    state: &AppState,
+    loadout_id: i64,
+    what: &str,
+) -> Result<(), String> {
+    if !state.game_running.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let is_minecraft = loadout::list(core)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .any(|l| l.id == loadout_id && l.game_id == MinecraftAdapter.id());
+    if is_minecraft {
+        return Err(format!(
+            "Une partie est en cours : les mods ne peuvent pas être {what} avant sa fin."
+        ));
+    }
+    Ok(())
+}
+
+/// Désinstaller: back to the archive. The installed files go to the data
+/// root's trash — they are not deleted. The archive itself is never touched.
+/// If the database update fails, the files are put back. Same Core
+/// orchestration for every game (`mod_lifecycle::uninstall`).
 /// Runs off the UI thread. The database lock is held for the whole call:
-/// the trash rename and the transaction roll back together, and a directory
-/// rename on the same volume is short.
+/// the trash renames and the transaction roll back together, and a rename on
+/// the same volume is short.
 #[tauri::command]
 pub(crate) async fn uninstall_mod(
     app: tauri::AppHandle,
@@ -374,48 +433,19 @@ pub(crate) fn run_uninstall(
 ) -> Result<Vec<ModRowDto>, String> {
     let _busy = state.claim_mod(mod_id)?;
     let core = state.core.lock().map_err(|e| e.to_string())?;
+    refuse_during_minecraft_session(&core, state, loadout_id, "désinstallés")?;
+    // Before the SKSE guard touches the game folder.
+    modlab_core::mod_lifecycle::refuse_if_shared(&core, loadout_id, mod_id)
+        .map_err(|e| e.to_string())?;
     // Before the mod's folder goes: the engine's root files are taken out of
     // the game's install root while their source still exists. Commit the
-    // engine guard only after the Core uninstall Plan succeeds.
+    // engine guard only after the Core uninstall succeeds.
     let mut engine_guard = sync_engine_mod_direct_install(&core, state, loadout_id, mod_id, false)?;
-    let source = loadout::entries(&core, loadout_id)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|row| row.mod_id == mod_id)
-        .map(|row| row.source_path);
-    let placed = source.as_ref().and_then(|source| {
-        crate::adapter_for_loadout(&core, loadout_id)
-            .ok()
-            .flatten()
-            .and_then(|adapter| adapter.retract_files(&state.data_root, mod_id, source))
-    });
-    let mut guards = Vec::new();
-    if let Some(paths) = placed {
-        for path in paths {
-            if let Some(guard) = modlab_core::files::trash_for_rollback(&state.data_root, &path)
-                .map_err(|e| e.to_string())?
-            {
-                guards.push(guard);
-            }
-        }
-    }
-    let uninstalled = modlab_core::install::uninstall_mod(
-        &core,
-        &state.data_root,
-        loadout_id,
-        mod_id,
-        &modlab_core::install::mod_dir(&state.data_root, mod_id),
-    );
-    if let Err(err) = uninstalled {
-        drop(guards);
-        // engine_guard drops without commit → restores SKSE root files
-        return Err(err.to_string());
-    }
+    modlab_core::mod_lifecycle::uninstall(&core, registry(), &state.data_root, loadout_id, mod_id)
+        .map_err(|e| e.to_string())?;
+    // engine_guard drops without commit on the error above → SKSE restored.
     if let Some(g) = engine_guard.as_mut() {
         g.commit();
-    }
-    for guard in guards {
-        guard.commit();
     }
     entries_dto(&core, loadout_id)
 }

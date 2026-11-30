@@ -165,6 +165,9 @@ export function useShellNavigation(params: UseShellNavigationParams) {
     setTab("dashboard");
     setSelectedMod(null);
     setExpanded((current) => expandGameKeepingOthers(current, id));
+    // The game's page needs no instance; keep the active one when it is
+    // already this game's, so the next instance tab still has a branch.
+    if (activeLoadout?.gameId === id) return;
     const first = loadouts.find((l) => l.gameId === id);
     if (first) void pickLoadout(first.id, "dashboard");
   }

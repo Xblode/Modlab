@@ -170,6 +170,8 @@ export function ExplorerTree({
   onToggleFavorite,
   onPickLoadout,
   onToggleExpanded,
+  onPickGame,
+  gamePageId,
   onAddGame,
   onRenameLoadout,
   onSetLoadoutChannel,
@@ -200,6 +202,10 @@ export function ExplorerTree({
   onToggleFavorite: (loadoutId: number) => void;
   onPickLoadout: (loadoutId: number) => void;
   onToggleExpanded: (gameId: string) => void;
+  /** Open the game's own page (Mon jeu). */
+  onPickGame: (gameId: string) => void;
+  /** Game whose page is on screen, or null. A second click on it folds the row. */
+  gamePageId: string | null;
   onAddGame: () => void;
   onRenameLoadout: (loadoutId: number, name: string) => void;
   onSetLoadoutChannel: (loadoutId: number, channel: Channel) => void;
@@ -385,7 +391,8 @@ export function ExplorerTree({
                   icon={<GameFolderMark open={open} />}
                   label={g.name}
                   expanded={open}
-                  onClick={() => onToggleExpanded(g.id)}
+                  current={gamePageId === g.id}
+                  onClick={() => (gamePageId === g.id ? onToggleExpanded(g.id) : onPickGame(g.id))}
                   onContextMenu={(e) => openGameMenu(e, g.id)}
                   trailing={
                     <span className="side-row-trailing">

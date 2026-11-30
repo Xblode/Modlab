@@ -216,7 +216,7 @@ fn jar_stem(jar_path: &Path) -> String {
 }
 
 /// Is this a mod jar (enabled), a disabled one, or neither?
-fn jar_state(path: &Path) -> Option<bool> {
+pub(crate) fn jar_state(path: &Path) -> Option<bool> {
     let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
     if name.ends_with(".jar") {
         Some(true)
@@ -496,6 +496,19 @@ fn enabled_jar_path(path: &Path) -> PathBuf {
     }
 }
 
+/// The file a stored path stands for, as it is on disk now: the path itself
+/// when it is a file, else (for a mod jar) its other form, `x.jar` ↔
+/// `x.jar.disabled`. `None` when neither exists, or for anything that is not a
+/// file and not a jar.
+pub(crate) fn existing_file(stored: &Path) -> Option<PathBuf> {
+    resolve_existing_jar(stored).ok()
+}
+
+/// Is this a mod jar, enabled or disabled (by its name)?
+pub(crate) fn is_mod_jar(path: &Path) -> bool {
+    jar_state(path).is_some()
+}
+
 /// Find the jar on disk for a stored path, tolerating a prior desync
 /// (DB says `.jar` while the file is already `.jar.disabled`, or the reverse).
 fn resolve_existing_jar(stored: &Path) -> io::Result<PathBuf> {
@@ -524,7 +537,7 @@ fn resolve_existing_jar(stored: &Path) -> io::Result<PathBuf> {
 
 /// Rename one jar on disk: `foo.jar` ↔ `foo.jar.disabled` to match `enabled`.
 /// Returns the path that exists after the call. Idempotent when already right.
-pub fn set_jar_enabled(jar_path: &Path, enabled: bool) -> io::Result<PathBuf> {
+pub(crate) fn set_jar_enabled(jar_path: &Path, enabled: bool) -> io::Result<PathBuf> {
     let current = resolve_existing_jar(jar_path)?;
     let currently_enabled = jar_state(&current) == Some(true);
     if currently_enabled == enabled {
@@ -553,97 +566,39 @@ pub fn set_jar_enabled(jar_path: &Path, enabled: bool) -> io::Result<PathBuf> {
     Ok(target)
 }
 
-/// Enable or disable a Minecraft mod: rename the jar on disk, update
-/// `source_path`, then flip the loadout flag through the Core cycle.
-/// Virtual loader rows (`modlab:branch-mc-loader:…`) only flip the DB flag.
-pub fn set_mod_enabled(
-    core: &Core,
-    loadout_id: i64,
-    mod_id: i64,
+/// The Minecraft side of Activer/Désactiver (the adapter's
+/// `set_enabled_files`): rename the jar `foo.jar` ↔ `foo.jar.disabled` to
+/// match `enabled`, and say what was done. `None` when there is nothing to
+/// do on disk: a virtual loader row, anything that is not a mod jar (a pack
+/// zip), or a jar that is already in the right form under the stored name.
+/// When the stored name is stale (the file exists under its other form
+/// already right), no rename happens but the row's new `source` is returned.
+pub(crate) fn enabled_change(
+    source: &Path,
     enabled: bool,
-) -> Result<bool, String> {
-    let rows = loadout::entries(core, loadout_id).map_err(|e| e.to_string())?;
-    let Some(row) = rows.into_iter().find(|r| r.mod_id == mod_id) else {
-        return loadout::set_enabled(core, loadout_id, mod_id, enabled).map_err(|e| e.to_string());
+) -> Result<Option<modlab_core::game_adapter::EnabledChange>, String> {
+    use modlab_core::game_adapter::EnabledChange;
+    if source
+        .to_string_lossy()
+        .starts_with(crate::branch_loader::SOURCE_PREFIX)
+        || jar_state(source).is_none()
+    {
+        return Ok(None);
+    }
+    let current = resolve_existing_jar(source).map_err(|e| e.to_string())?;
+    let target = set_jar_enabled(&current, enabled).map_err(|e| e.to_string())?;
+    if path_key(&target) == path_key(source) {
+        return Ok(None);
+    }
+    let renames = if target == current {
+        Vec::new()
+    } else {
+        vec![(current, target.clone())]
     };
-
-    let path_text = row.source_path.to_string_lossy();
-    if path_text.starts_with(crate::branch_loader::SOURCE_PREFIX) {
-        return loadout::set_enabled(core, loadout_id, mod_id, enabled).map_err(|e| e.to_string());
-    }
-    if jar_state(&row.source_path).is_none() {
-        return loadout::set_enabled(core, loadout_id, mod_id, enabled).map_err(|e| e.to_string());
-    }
-
-    let new_path = set_jar_enabled(&row.source_path, enabled).map_err(|e| e.to_string())?;
-    if path_key(&new_path) != path_key(&row.source_path) {
-        modlab_core::download::relocate_source(core, mod_id, &new_path)
-            .map_err(|e| e.to_string())?;
-    }
-    loadout::set_enabled(core, loadout_id, mod_id, enabled).map_err(|e| e.to_string())
-}
-
-/// Remove a Minecraft mod from the loadout **and** from the instance `mods/`
-/// folder. The jar (`.jar` or `.jar.disabled`) and any companion files the
-/// adapter recorded are moved to the data-root trash — never deleted outright.
-/// If the soft-delete fails, trash guards restore the files. Virtual loader
-/// rows only leave the list (no disk path).
-pub fn remove_mod(
-    core: &Core,
-    data_root: &Path,
-    loadout_id: i64,
-    mod_id: i64,
-) -> Result<(), String> {
-    let rows = loadout::entries(core, loadout_id).map_err(|e| e.to_string())?;
-    let Some(row) = rows.into_iter().find(|r| r.mod_id == mod_id) else {
-        return modlab_core::download::remove(core, mod_id).map_err(|e| e.to_string());
-    };
-
-    let path_text = row.source_path.to_string_lossy();
-    if path_text.starts_with(crate::branch_loader::SOURCE_PREFIX) {
-        return modlab_core::download::remove(core, mod_id).map_err(|e| e.to_string());
-    }
-
-    let mut to_trash: Vec<PathBuf> = Vec::new();
-    if jar_state(&row.source_path).is_some() {
-        match resolve_existing_jar(&row.source_path) {
-            Ok(path) => to_trash.push(path),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.to_string()),
-        }
-    }
-    if let Some(extra) = crate::install::retract(data_root, mod_id, &row.source_path) {
-        for path in extra {
-            if !to_trash
-                .iter()
-                .any(|kept| path_key(kept) == path_key(&path))
-            {
-                to_trash.push(path);
-            }
-        }
-    }
-
-    let mut guards = Vec::new();
-    for path in &to_trash {
-        if let Some(guard) =
-            modlab_core::files::trash_for_rollback(data_root, path).map_err(|e| e.to_string())?
-        {
-            guards.push(guard);
-        }
-    }
-
-    match modlab_core::download::remove(core, mod_id) {
-        Ok(()) => {
-            for guard in guards {
-                guard.commit();
-            }
-            Ok(())
-        }
-        Err(err) => {
-            drop(guards);
-            Err(err.to_string())
-        }
-    }
+    Ok(Some(EnabledChange {
+        source: target,
+        renames,
+    }))
 }
 
 #[cfg(test)]
@@ -980,7 +935,7 @@ mod tests {
         assert_eq!(sync_mods_dir(&core, lo.id, &mods).unwrap(), 1);
         let mod_id = loadout::entries(&core, lo.id).unwrap()[0].mod_id;
 
-        assert!(set_mod_enabled(&core, lo.id, mod_id, false).unwrap());
+        assert!(toggle(&core, lo.id, mod_id, false).unwrap());
         let rows = loadout::entries(&core, lo.id).unwrap();
         assert!(!rows[0].enabled);
         assert!(
@@ -994,7 +949,7 @@ mod tests {
         assert!(mods.join("sodium.jar.disabled").is_file());
         assert!(!mods.join("sodium.jar").exists());
 
-        assert!(set_mod_enabled(&core, lo.id, mod_id, true).unwrap());
+        assert!(toggle(&core, lo.id, mod_id, true).unwrap());
         let rows = loadout::entries(&core, lo.id).unwrap();
         assert!(rows[0].enabled);
         assert!(
@@ -1030,7 +985,7 @@ mod tests {
         .unwrap();
         let mod_id = loadout::entries(&core, lo.id).unwrap()[0].mod_id;
 
-        assert!(set_mod_enabled(&core, lo.id, mod_id, false).unwrap());
+        assert!(toggle(&core, lo.id, mod_id, false).unwrap());
         let rows = loadout::entries(&core, lo.id).unwrap();
         assert!(!rows[0].enabled);
         assert_eq!(
@@ -1041,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_mod_trashes_enabled_jar_out_of_mods() {
+    fn removing_trashes_an_enabled_jar_out_of_mods() {
         let data = tempfile::tempdir().unwrap();
         let core = Core::open_in_memory().unwrap();
         let instance = tempfile::tempdir().unwrap();
@@ -1052,7 +1007,7 @@ mod tests {
         assert_eq!(sync_mods_dir(&core, lo.id, &mods).unwrap(), 1);
         let mod_id = loadout::entries(&core, lo.id).unwrap()[0].mod_id;
 
-        remove_mod(&core, data.path(), lo.id, mod_id).unwrap();
+        supprimer(&core, data.path(), lo.id, mod_id).unwrap();
 
         assert!(
             !mods.join("sodium.jar").exists(),
@@ -1079,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_mod_trashes_disabled_jar_out_of_mods() {
+    fn removing_trashes_a_disabled_jar_out_of_mods() {
         let data = tempfile::tempdir().unwrap();
         let core = Core::open_in_memory().unwrap();
         let instance = tempfile::tempdir().unwrap();
@@ -1089,10 +1044,10 @@ mod tests {
         let lo = loadout::create(&core, "minecraft", "Survie").unwrap();
         assert_eq!(sync_mods_dir(&core, lo.id, &mods).unwrap(), 1);
         let mod_id = loadout::entries(&core, lo.id).unwrap()[0].mod_id;
-        assert!(set_mod_enabled(&core, lo.id, mod_id, false).unwrap());
+        assert!(toggle(&core, lo.id, mod_id, false).unwrap());
         assert!(mods.join("lithium.jar.disabled").is_file());
 
-        remove_mod(&core, data.path(), lo.id, mod_id).unwrap();
+        supprimer(&core, data.path(), lo.id, mod_id).unwrap();
 
         assert!(!mods.join("lithium.jar").exists());
         assert!(
@@ -1103,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_mod_is_a_noop_on_disk_for_virtual_loader_rows() {
+    fn removing_a_virtual_loader_row_touches_no_file() {
         let data = tempfile::tempdir().unwrap();
         let core = Core::open_in_memory().unwrap();
         let lo = loadout::create(&core, "minecraft", "Survie").unwrap();
@@ -1121,7 +1076,7 @@ mod tests {
         .unwrap();
         let mod_id = loadout::entries(&core, lo.id).unwrap()[0].mod_id;
 
-        remove_mod(&core, data.path(), lo.id, mod_id).unwrap();
+        supprimer(&core, data.path(), lo.id, mod_id).unwrap();
 
         assert!(loadout::entries(&core, lo.id).unwrap().is_empty());
         assert!(
@@ -1151,48 +1106,224 @@ mod tests {
         (mod_id, archive)
     }
 
-    /// Characterization (C2-0): Activer/Désactiver on an ARCHIVED row whose
-    /// archive is a `.jar` renames the file in the downloads folder, because
-    /// `source_path` of an archived row is the archive itself. Current
-    /// behavior, to change in C2a/C2b: the archive must never be renamed, and
-    /// a row that is not installed should be refused.
+    /// C2b (was the C2-0 characterization): Activer/Désactiver on an ARCHIVED
+    /// row whose archive is a `.jar` is refused, and the archive in the
+    /// downloads folder keeps its name.
     #[test]
-    fn set_mod_enabled_on_an_archived_jar_row_renames_the_download_archive() {
+    fn set_enabled_on_an_archived_jar_row_is_refused_and_the_archive_stays() {
         let core = Core::open_in_memory().unwrap();
         let downloads = tempfile::tempdir().unwrap();
         let lo = loadout::create(&core, "minecraft", "Survie").unwrap();
         let (mod_id, archive) = archived_jar_row(&core, lo.id, downloads.path());
         let before = loadout::entries(&core, lo.id).unwrap();
         assert_eq!(before[0].status, loadout::STATUS_ARCHIVED);
-        assert_eq!(before[0].source_path, archive);
-        assert_eq!(before[0].archive_path.as_deref(), Some(archive.as_path()));
 
-        assert!(set_mod_enabled(&core, lo.id, mod_id, false).unwrap());
+        let err = toggle(&core, lo.id, mod_id, false).unwrap_err();
 
-        let disabled = downloads.path().join("sodium.jar.disabled");
-        assert!(disabled.is_file(), "the archive was renamed on disk");
-        assert!(!archive.exists(), "the original archive name is gone");
+        assert!(err.contains("installe-le d'abord"), "{err}");
+        assert!(archive.is_file(), "the archive keeps its name");
+        assert!(!downloads.path().join("sodium.jar.disabled").exists());
         let after = loadout::entries(&core, lo.id).unwrap();
-        assert_eq!(after[0].status, loadout::STATUS_ARCHIVED, "still archived");
-        assert_eq!(
-            after[0].source_path, disabled,
-            "source_path follows the rename"
-        );
-        assert_eq!(
-            after[0].archive_path.as_deref(),
-            Some(archive.as_path()),
-            "archive_path is NOT updated: it now points at a file that is gone"
-        );
-        assert!(!after[0].archive_path.as_deref().unwrap().exists());
+        assert_eq!(after[0].source_path, archive);
+        assert_eq!(after[0].enabled, before[0].enabled);
     }
 
-    /// Characterization (C2-0): removing an ARCHIVED row whose `.jar` archive
-    /// is also used by a row of another instance sends the shared archive to
-    /// the trash. The other instance's row keeps pointing at the old path.
-    /// Current behavior, to change in C2a: the archive stays while another
-    /// line uses it.
+    /// C2b: a line already in the state asked for is left alone: no rename,
+    /// nothing journaled.
     #[test]
-    fn remove_mod_on_an_archived_row_trashes_an_archive_shared_with_another_instance() {
+    fn set_enabled_on_a_line_already_in_that_state_does_nothing() {
+        let core = Core::open_in_memory().unwrap();
+        let instance = tempfile::tempdir().unwrap();
+        let mods = mods_dir(instance.path());
+        fs::create_dir_all(&mods).unwrap();
+        let _ = fabric_jar(&mods, "sodium.jar", "sodium", "Sodium", "0.5.8");
+        let lo = loadout::create(&core, "minecraft", "Survie").unwrap();
+        sync_mods_dir(&core, lo.id, &mods).unwrap();
+        let mod_id = loadout::entries(&core, lo.id).unwrap()[0].mod_id;
+        let journal = modlab_core::transaction::list(&core, 50).unwrap().len();
+
+        assert!(!toggle(&core, lo.id, mod_id, true).unwrap());
+
+        assert!(mods.join("sodium.jar").is_file());
+        assert_eq!(
+            modlab_core::transaction::list(&core, 50).unwrap().len(),
+            journal,
+            "nothing journaled"
+        );
+    }
+
+    /// C2b: the jar is renamed first, then the row and the flag are written
+    /// in one plan. When that write fails, the rename is undone: the file
+    /// has its old name again and the row its old path and flag.
+    #[test]
+    fn a_database_failure_after_the_rename_puts_the_jar_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("modlab.db");
+        let core = Core::open(&db_path).unwrap();
+        let mods = mods_dir(&dir.path().join("instance"));
+        fs::create_dir_all(&mods).unwrap();
+        let _ = fabric_jar(&mods, "sodium.jar", "sodium", "Sodium", "0.5.8");
+        let lo = loadout::create(&core, "minecraft", "Survie").unwrap();
+        assert_eq!(sync_mods_dir(&core, lo.id, &mods).unwrap(), 1);
+        let mod_id = loadout::entries(&core, lo.id).unwrap()[0].mod_id;
+        // From now on, no `source_path` can be rewritten.
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER boom BEFORE UPDATE OF source_path ON mod_ \
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+
+        let err = toggle(&core, lo.id, mod_id, false).unwrap_err();
+
+        assert!(err.contains("boom"), "{err}");
+        assert!(mods.join("sodium.jar").is_file(), "the file is put back");
+        assert!(!mods.join("sodium.jar.disabled").exists());
+        let rows = loadout::entries(&core, lo.id).unwrap();
+        assert!(rows[0].enabled, "the flag was not flipped");
+        assert!(rows[0]
+            .source_path
+            .to_string_lossy()
+            .ends_with("sodium.jar"));
+    }
+
+    /// C2b: a failure of the plan's check (here the flag write is undone by a
+    /// trigger) also puts the jar and the row back.
+    #[test]
+    fn a_failed_check_after_the_rename_puts_the_jar_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("modlab.db");
+        let core = Core::open(&db_path).unwrap();
+        let mods = mods_dir(&dir.path().join("instance"));
+        fs::create_dir_all(&mods).unwrap();
+        let _ = fabric_jar(&mods, "sodium.jar", "sodium", "Sodium", "0.5.8");
+        let lo = loadout::create(&core, "minecraft", "Survie").unwrap();
+        sync_mods_dir(&core, lo.id, &mods).unwrap();
+        let mod_id = loadout::entries(&core, lo.id).unwrap()[0].mod_id;
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER keep AFTER UPDATE OF enabled ON loadout_entry \
+                 BEGIN UPDATE loadout_entry SET enabled = 1 \
+                 WHERE loadout_id = NEW.loadout_id AND mod_id = NEW.mod_id; END;",
+            )
+            .unwrap();
+
+        let err = toggle(&core, lo.id, mod_id, false).unwrap_err();
+
+        assert!(err.contains("vérification échouée"), "{err}");
+        assert!(mods.join("sodium.jar").is_file(), "the file is put back");
+        assert!(!mods.join("sodium.jar.disabled").exists());
+        let rows = loadout::entries(&core, lo.id).unwrap();
+        assert!(rows[0]
+            .source_path
+            .to_string_lossy()
+            .ends_with("sodium.jar"));
+    }
+
+    /// C2b, branches: the flag is per branch, the jar is shared. Disabling in
+    /// one branch renames the shared file and the shared `source_path`; the
+    /// other branch keeps `enabled = true` and nothing resynchronises it
+    /// (no branch change touches files). FROZEN as it is today. Activer in
+    /// that other branch repairs the file (the adapter is asked even though
+    /// the flag already says enabled).
+    #[test]
+    fn a_forked_branch_keeps_its_flag_when_the_shared_file_is_renamed() {
+        let core = Core::open_in_memory().unwrap();
+        let instance = tempfile::tempdir().unwrap();
+        let mods = mods_dir(instance.path());
+        fs::create_dir_all(&mods).unwrap();
+        let _ = fabric_jar(&mods, "sodium.jar", "sodium", "Sodium", "0.5.8");
+        let main = loadout::create(&core, "minecraft", "Survie").unwrap();
+        sync_mods_dir(&core, main.id, &mods).unwrap();
+        let mod_id = loadout::entries(&core, main.id).unwrap()[0].mod_id;
+        let fork = loadout::create_branch(&core, main.id, "essai").unwrap();
+
+        assert!(toggle(&core, main.id, mod_id, false).unwrap());
+
+        let in_main = loadout::entries(&core, main.id).unwrap().remove(0);
+        let in_fork = loadout::entries(&core, fork.id).unwrap().remove(0);
+        assert!(!in_main.enabled);
+        assert!(in_fork.enabled, "the other branch still says enabled");
+        assert!(mods.join("sodium.jar.disabled").is_file());
+        assert!(!mods.join("sodium.jar").exists(), "while the file is off");
+        assert_eq!(in_fork.source_path, in_main.source_path, "shared row");
+
+        // Activer in the fork: the flag already matches, the file is repaired.
+        assert!(toggle(&core, fork.id, mod_id, true).unwrap());
+        assert!(mods.join("sodium.jar").is_file());
+        // ... and now the main branch says disabled over an enabled file.
+        assert!(!loadout::entries(&core, main.id).unwrap()[0].enabled);
+    }
+
+    /// C2b: a virtual loader line only flips the flag; its token stays.
+    #[test]
+    fn set_enabled_on_a_virtual_loader_row_flips_only_the_flag() {
+        let core = Core::open_in_memory().unwrap();
+        let lo = loadout::create(&core, "minecraft", "Survie").unwrap();
+        let token = crate::branch_loader::source_token("neoforge", "26.3", Some("1.0"));
+        loadout::import_mods(
+            &core,
+            lo.id,
+            &[loadout::ImportEntry {
+                name: "NeoForge".into(),
+                source_path: PathBuf::from(&token),
+                enabled: true,
+                version: Some("1.0".into()),
+            }],
+        )
+        .unwrap();
+        let mod_id = loadout::entries(&core, lo.id).unwrap()[0].mod_id;
+
+        assert!(toggle(&core, lo.id, mod_id, false).unwrap());
+
+        let rows = loadout::entries(&core, lo.id).unwrap();
+        assert!(!rows[0].enabled);
+        assert_eq!(rows[0].source_path.to_string_lossy(), token);
+    }
+
+    fn minecraft_registry() -> modlab_core::adapter_registry::AdapterRegistry {
+        modlab_core::adapter_registry::AdapterRegistry::new(vec![&crate::MinecraftAdapter])
+    }
+
+    /// Supprimer, through the Core's one orchestration (this crate no longer
+    /// has a removal of its own).
+    fn supprimer(
+        core: &Core,
+        data_root: &Path,
+        loadout_id: i64,
+        mod_id: i64,
+    ) -> modlab_core::Result<modlab_core::mod_lifecycle::Removal> {
+        modlab_core::mod_lifecycle::remove(
+            core,
+            &minecraft_registry(),
+            data_root,
+            loadout_id,
+            mod_id,
+        )
+    }
+
+    /// Activer/Désactiver, through the Core's one orchestration. `true` when
+    /// something changed.
+    fn toggle(core: &Core, loadout_id: i64, mod_id: i64, enabled: bool) -> Result<bool, String> {
+        modlab_core::mod_lifecycle::set_enabled(
+            core,
+            &minecraft_registry(),
+            &std::env::temp_dir(),
+            loadout_id,
+            mod_id,
+            enabled,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// C2a (was `remove_mod_on_an_archived_row_trashes_an_archive_shared_with_
+    /// another_instance`): removing an ARCHIVED row whose `.jar` archive is
+    /// also used by another instance leaves the shared archive where it is,
+    /// and the other line keeps pointing at a file that exists.
+    #[test]
+    fn removing_an_archived_row_keeps_an_archive_shared_with_another_instance() {
         let data = tempfile::tempdir().unwrap();
         let core = Core::open_in_memory().unwrap();
         let downloads = data.path().join("downloads");
@@ -1216,69 +1347,56 @@ mod tests {
             modlab_core::download::attach_to_loadout(&core, download, second.id, None).unwrap();
         assert_ne!(first_mod, second_mod);
 
-        remove_mod(&core, data.path(), first.id, first_mod).unwrap();
+        let removal = modlab_core::mod_lifecycle::remove(
+            &core,
+            &minecraft_registry(),
+            data.path(),
+            first.id,
+            first_mod,
+        )
+        .unwrap();
 
         assert!(loadout::entries(&core, first.id).unwrap().is_empty());
-        assert!(!archive.exists(), "the shared archive left downloads");
-        let trash = data.path().join("trash");
+        assert_eq!(
+            removal.archive,
+            modlab_core::mod_lifecycle::ArchiveOutcome::Kept
+        );
+        assert!(archive.is_file(), "the shared archive did not move");
         assert!(
-            fs::read_dir(&trash).unwrap().any(|e| e
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains("sodium")),
-            "and went to the trash"
+            !data.path().join("trash").exists(),
+            "nothing went to the trash"
         );
         let other = loadout::entries(&core, second.id).unwrap();
         assert_eq!(other.len(), 1, "the other instance still lists its line");
         assert_eq!(other[0].archive_path.as_deref(), Some(archive.as_path()));
-        assert!(
-            !other[0].archive_path.as_deref().unwrap().exists(),
-            "but its archive is gone: it points at nothing"
-        );
+        assert!(other[0].archive_path.as_deref().unwrap().is_file());
     }
 
-    /// Characterization (C2-0): the jar is renamed first and the database
-    /// updated after. When the database step fails, the error comes back but
-    /// the file stays renamed and the row keeps the old name and flag.
-    /// Current behavior, to change in C2b: the rename is undone.
+    /// C2a: the last instance to use a `.jar` archive takes it to the trash
+    /// with the row, whatever the archive's extension (here `.jar`).
     #[test]
-    fn a_database_failure_after_the_rename_leaves_the_jar_renamed() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("modlab.db");
-        let core = Core::open(&db_path).unwrap();
-        let mods = mods_dir(&dir.path().join("instance"));
-        fs::create_dir_all(&mods).unwrap();
-        let _ = fabric_jar(&mods, "sodium.jar", "sodium", "Sodium", "0.5.8");
+    fn removing_the_last_archived_jar_row_trashes_the_archive() {
+        let data = tempfile::tempdir().unwrap();
+        let core = Core::open_in_memory().unwrap();
+        let downloads = data.path().join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
         let lo = loadout::create(&core, "minecraft", "Survie").unwrap();
-        assert_eq!(sync_mods_dir(&core, lo.id, &mods).unwrap(), 1);
-        let mod_id = loadout::entries(&core, lo.id).unwrap()[0].mod_id;
-        // From now on, no `source_path` can be rewritten.
-        rusqlite::Connection::open(&db_path)
+        let (mod_id, archive) = archived_jar_row(&core, lo.id, &downloads);
+
+        modlab_core::mod_lifecycle::remove(
+            &core,
+            &minecraft_registry(),
+            data.path(),
+            lo.id,
+            mod_id,
+        )
+        .unwrap();
+
+        assert!(!archive.exists());
+        assert!(fs::read_dir(data.path().join("trash")).unwrap().any(|e| e
             .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER boom BEFORE UPDATE OF source_path ON mod_ \
-                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
-            )
-            .unwrap();
-
-        let err = set_mod_enabled(&core, lo.id, mod_id, false).unwrap_err();
-
-        assert!(err.contains("boom"), "{err}");
-        assert!(
-            mods.join("sodium.jar.disabled").is_file(),
-            "the file stays renamed"
-        );
-        assert!(!mods.join("sodium.jar").exists());
-        let rows = loadout::entries(&core, lo.id).unwrap();
-        assert!(rows[0].enabled, "the flag was not flipped");
-        assert!(
-            rows[0]
-                .source_path
-                .to_string_lossy()
-                .ends_with("sodium.jar"),
-            "source_path still names the old file: {:?}",
-            rows[0].source_path
-        );
+            .file_name()
+            .to_string_lossy()
+            .contains("sodium")));
     }
 }

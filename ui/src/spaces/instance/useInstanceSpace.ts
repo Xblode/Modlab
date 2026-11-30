@@ -193,7 +193,7 @@ export function useInstanceSpace(params: UseInstanceSpaceParams) {
     await refresh(result.loadout.id);
     setGameId(result.loadout.gameId);
     setExpanded((current) => expandGameKeepingOthers(current, result.loadout.gameId));
-    setTab("dashboard");
+    setTab("mods");
     setMo2Open(false);
     setToast(
       `${result.imported} mod(s) importé(s) dans « ${result.loadout.name} » — les mods pointent vers les dossiers MO2, en place.`,
@@ -209,7 +209,7 @@ export function useInstanceSpace(params: UseInstanceSpaceParams) {
       await refresh(result.loadout.id);
       setGameId(result.loadout.gameId);
       setExpanded((current) => expandGameKeepingOthers(current, result.loadout.gameId));
-      setTab("dashboard");
+      setTab("mods");
       setToast(
         `${result.imported} mod(s) importé(s) dans « ${result.loadout.name} » — les jars restent dans le dossier mods/, rien n'a été déplacé.`,
       );
@@ -345,7 +345,7 @@ export function useInstanceSpace(params: UseInstanceSpaceParams) {
     );
     setLoadoutId(created.id);
     setGameId(created.gameId);
-    setTab(created.gameId === "minecraft" ? "mods" : "dashboard");
+    setTab("mods");
     setToast(`Instance « ${created.instanceName} » créée.`);
     setCreateOpen(false);
   }

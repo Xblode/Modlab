@@ -22,7 +22,21 @@ pub fn trash_dir(data_root: &Path) -> PathBuf {
 
 /// Move `path` into the internal trash. The returned path is where the
 /// bytes now live. `path` itself is gone.
+///
+/// The move is a rename, so the trash must sit on the same volume as `path`.
+/// When it does not, the rename fails, nothing is copied or deleted, and the
+/// error says so in plain French: the file is still where it was.
 pub fn move_to_trash(data_root: &Path, path: &Path) -> Result<PathBuf> {
+    move_to_trash_with(data_root, path, |from, to| fs::rename(from, to))
+}
+
+/// [`move_to_trash`] with the rename injected, so a test can stand in for a
+/// trash that sits on another volume.
+fn move_to_trash_with(
+    data_root: &Path,
+    path: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PathBuf> {
     if !path.exists() {
         return Err(CoreError::Message(format!(
             "rien à mettre à la corbeille : {}",
@@ -35,8 +49,35 @@ pub fn move_to_trash(data_root: &Path, path: &Path) -> Result<PathBuf> {
         .file_name()
         .unwrap_or_else(|| std::ffi::OsStr::new("item"));
     let dest = unique_in(&trash, name);
-    fs::rename(path, &dest)?;
-    Ok(dest)
+    match rename(path, &dest) {
+        Ok(()) => Ok(dest),
+        Err(err) if crosses_volumes(&err) => Err(CoreError::Message(format!(
+            "« {} » ne peut pas aller dans la corbeille de ModLab : elle est sur un autre disque ({}). Rien n'a été déplacé ni perdu.",
+            path.display(),
+            trash.display()
+        ))),
+        Err(err) if in_use(&err) => Err(CoreError::Message(format!(
+            "« {} » est en cours d'utilisation par un autre programme (ou par ModLab, \
+             pendant une vérification) : réessaie dans un instant. Rien n'a été déplacé ni perdu.",
+            path.display()
+        ))),
+        Err(err) => Err(CoreError::Io(err)),
+    }
+}
+
+/// True when a rename failed because another process holds the file open.
+fn in_use(err: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION on Windows.
+    err.kind() == std::io::ErrorKind::ResourceBusy
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33)))
+}
+
+/// True when a rename failed because source and destination are on two
+/// different volumes.
+fn crosses_volumes(err: &std::io::Error) -> bool {
+    // ERROR_NOT_SAME_DEVICE on Windows, EXDEV on Unix.
+    err.kind() == std::io::ErrorKind::CrossesDevices
+        || err.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 })
 }
 
 /// A directory swap that puts the previous tree back unless [`DirSwap::commit`]
@@ -413,6 +454,53 @@ mod tests {
             b"mesh"
         );
         assert_eq!(tree(&game), before);
+    }
+
+    #[test]
+    fn a_trash_on_another_volume_fails_cleanly_and_loses_nothing() {
+        let root = scratch("cross-volume");
+        let file = root.path().join("mods").join("sodium.jar");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"jar").unwrap();
+        let folder = root.path().join("mods").join("9");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a.nif"), b"mesh").unwrap();
+
+        // The rename a move across two drives would fail with.
+        let other_drive =
+            |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices));
+        for path in [&file, &folder] {
+            let err = move_to_trash_with(root.path(), path, other_drive).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("un autre disque"), "{text}");
+            assert!(text.contains("Rien n'a été déplacé ni perdu"), "{text}");
+            assert!(path.exists(), "{} is still in place", path.display());
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"jar");
+        assert_eq!(fs::read(folder.join("a.nif")).unwrap(), b"mesh");
+        assert!(
+            fs::read_dir(trash_dir(root.path()))
+                .unwrap()
+                .next()
+                .is_none(),
+            "nothing reached the trash"
+        );
+        // A file another process holds open: a clear message too.
+        let busy = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::ResourceBusy));
+        let err = move_to_trash_with(root.path(), &file, busy).unwrap_err();
+        assert!(
+            err.to_string().contains("réessaie dans un instant"),
+            "{err}"
+        );
+        assert!(file.exists(), "still in place");
+        #[cfg(windows)]
+        assert!(in_use(&std::io::Error::from_raw_os_error(32)));
+        // The platform's own code for the same failure is recognised too.
+        let raw = std::io::Error::from_raw_os_error(if cfg!(windows) { 17 } else { 18 });
+        assert!(crosses_volumes(&raw));
+        assert!(!crosses_volumes(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
     }
 
     #[test]

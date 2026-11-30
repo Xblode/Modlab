@@ -199,17 +199,45 @@ fn adjustments_for(path: &Path) -> InstallAdjustments {
     }
 }
 
+/// The files to take out of the instance when an INSTALLED mod goes (the Core
+/// asks for installed rows only: the `source` of an archived row is its
+/// download, never an installed file).
+///
+/// - The files the record `placed/mod-N.txt` names, each found under either
+///   of its two names (`x.jar` or `x.jar.disabled`: Désactiver renames the
+///   file and does not touch the record).
+/// - When the record names nothing that is still there (no record, an empty
+///   one, a stale one), the row's own file: `source`, in the same two forms,
+///   when it sits under `instances/` or is a mod jar. A pack or any other
+///   file outside `instances/` is never listed.
+/// - The record itself, last.
 pub fn retract(data_root: &Path, mod_id: i64, source: &Path) -> Option<Vec<PathBuf>> {
-    let mut paths = read_record(data_root, mod_id);
+    fn add(paths: &mut Vec<PathBuf>, path: PathBuf) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for recorded in read_record(data_root, mod_id) {
+        if let Some(found) = instance::existing_file(&recorded) {
+            add(&mut paths, found);
+        }
+    }
+    if paths.is_empty() {
+        let instances = data_root.join("instances");
+        let downloads = data_root.join("downloads");
+        if let Some(own) = instance::existing_file(source) {
+            // The downloads folder holds archives, never installed files.
+            let own_file = !own.starts_with(&downloads);
+            if own_file && (own.starts_with(&instances) || instance::is_mod_jar(&own)) {
+                add(&mut paths, own);
+            }
+        }
+    }
     let record = record_path(data_root, mod_id);
-    if record.is_file() && !paths.iter().any(|path| path == &record) {
-        paths.push(record);
+    if record.is_file() {
+        add(&mut paths, record);
     }
-    let instances = data_root.join("instances");
-    if paths.is_empty() && source.is_file() && source.starts_with(&instances) {
-        paths.push(source.to_path_buf());
-    }
-    paths.retain(|path| path.is_file());
     if paths.is_empty() {
         None
     } else {
@@ -1019,12 +1047,11 @@ mod tests {
         );
     }
 
-    /// Characterization (C2-0): after Désactiver, the record still names
-    /// `x.jar` while the file on disk is `x.jar.disabled`. `retract` drops the
-    /// missing name and lists only the record file, so the renamed jar is not
-    /// among the files to trash. Current behavior, to change in C2a.
+    /// C2a: after Désactiver the record still names `x.jar` while the file is
+    /// `x.jar.disabled`: the renamed jar is listed (under its real name), then
+    /// the record. Before, only the record was.
     #[test]
-    fn retract_after_a_disable_lists_the_record_but_not_the_renamed_jar() {
+    fn retract_after_a_disable_lists_the_renamed_jar_and_the_record() {
         let data = tempfile::tempdir().unwrap();
         let mods = data.path().join("instances").join("minecraft").join("mods");
         fs::create_dir_all(&mods).unwrap();
@@ -1035,19 +1062,35 @@ mod tests {
         fs::rename(&jar, &disabled).unwrap();
 
         // The row's source_path follows the rename (see `set_mod_enabled`).
-        let listed = retract(data.path(), 7, &disabled).expect("the record is listed");
+        let listed = retract(data.path(), 7, &disabled).expect("the jar and the record");
 
-        assert_eq!(listed, vec![record]);
-        assert!(!listed.contains(&disabled), "the .disabled jar is missed");
+        assert_eq!(listed, vec![disabled.clone(), record.clone()]);
+        // The same answer when the row still says `x.jar` (a stale source).
+        assert_eq!(retract(data.path(), 7, &jar), Some(vec![disabled, record]));
     }
 
-    /// Characterization (C2-0): a pack whose `placed/mod-N.txt` is EMPTY.
-    /// The empty record is itself a file, so the list is not empty and the
-    /// fallback on `source_path` never runs: only the record would go to the
-    /// trash and the placed pack stays in the instance. Current behavior,
-    /// to change in C2a.
+    /// C2a: every file of a multi-jar install is found under either name, and
+    /// a jar that was re-enabled after being recorded as disabled too.
     #[test]
-    fn retract_with_an_empty_record_lists_only_the_record_not_the_pack() {
+    fn retract_finds_each_recorded_file_enabled_or_disabled() {
+        let data = tempfile::tempdir().unwrap();
+        let mods = data.path().join("instances").join("minecraft").join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let (a, b) = (mods.join("a.jar"), mods.join("b.jar"));
+        fs::write(&a, b"a").unwrap();
+        fs::write(mods.join("b.jar.disabled"), b"b").unwrap();
+        let record = write_record(data.path(), 8, &[a.clone(), b.clone()]).unwrap();
+
+        let listed = retract(data.path(), 8, &a).unwrap();
+
+        assert_eq!(listed, vec![a, mods.join("b.jar.disabled"), record]);
+    }
+
+    /// C2a: a pack whose `placed/mod-N.txt` is EMPTY. The empty record no
+    /// longer hides the fallback on `source_path`: the pack and the record are
+    /// both listed. Before, only the record was, and the pack stayed.
+    #[test]
+    fn retract_with_an_empty_record_lists_the_pack_and_the_record() {
         let data = tempfile::tempdir().unwrap();
         let packs = data
             .path()
@@ -1061,15 +1104,14 @@ mod tests {
         fs::create_dir_all(record.parent().unwrap()).unwrap();
         fs::write(&record, b"").unwrap();
 
-        let listed = retract(data.path(), 3, &pack).expect("the record is listed");
+        let listed = retract(data.path(), 3, &pack).expect("the pack and the record");
 
-        assert_eq!(listed, vec![record]);
+        assert_eq!(listed, vec![pack, record]);
     }
 
-    /// Characterization (C2-0): with NO record, the placed pack is found only
-    /// through `source_path`, and only when it sits under `instances/`.
-    /// Anything else gives `None`: nothing to trash. Current behavior, to
-    /// change in C2a.
+    /// With NO record, the placed pack is found only through `source_path`,
+    /// and only when it sits under `instances/` (or is a mod jar, see below).
+    /// Anything else gives `None`: nothing to trash.
     #[test]
     fn retract_without_a_record_falls_back_on_a_source_inside_instances_only() {
         let data = tempfile::tempdir().unwrap();
@@ -1099,5 +1141,37 @@ mod tests {
             None,
             "nor a source that is not a file"
         );
+    }
+
+    /// The downloads folder holds archives: a source there is never listed,
+    /// jar or not.
+    #[test]
+    fn retract_never_lists_a_file_of_the_downloads_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let downloads = data.path().join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let jar = downloads.join("sodium.jar");
+        fs::write(&jar, b"jar").unwrap();
+
+        assert_eq!(retract(data.path(), 6, &jar), None);
+    }
+
+    /// C2a: a jar registered in place (an imported instance, outside
+    /// `instances/`) is its own installed file: Supprimer trashes it, as it
+    /// did before. A foreign non-jar file is still never listed.
+    #[test]
+    fn retract_lists_an_imported_jar_outside_instances_but_no_other_foreign_file() {
+        let data = tempfile::tempdir().unwrap();
+        let foreign = tempfile::tempdir().unwrap();
+        let jar = foreign.path().join("lithium.jar");
+        fs::write(&jar, b"jar").unwrap();
+        let note = foreign.path().join("notes.txt");
+        fs::write(&note, b"x").unwrap();
+
+        assert_eq!(retract(data.path(), 5, &jar), Some(vec![jar.clone()]));
+        let disabled = foreign.path().join("lithium.jar.disabled");
+        fs::rename(&jar, &disabled).unwrap();
+        assert_eq!(retract(data.path(), 5, &disabled), Some(vec![disabled]));
+        assert_eq!(retract(data.path(), 5, &note), None);
     }
 }

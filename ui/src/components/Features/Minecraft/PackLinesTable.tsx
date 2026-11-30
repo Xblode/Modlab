@@ -2,8 +2,11 @@ import { Ico } from "../../../Ico";
 import type { PackLine } from "../../../api";
 import { Checkbox } from "../../ui";
 
-/** Same family as the folder table: icon, name, state, one action. */
-const COLS = "28px minmax(200px, 1fr) 128px 120px";
+/**
+ * Pack icon (as wide as the Mods table's drag column, but nothing to drag),
+ * checkbox, name, state (right-aligned), one action.
+ */
+const COLS = "20px 28px minmax(200px, 1fr) 128px 120px";
 
 type Group = { title: string; icon: string; lines: PackLine[]; emptyHint: string };
 
@@ -93,8 +96,9 @@ export function PackLinesTable({
           }}
         >
           <div />
+          <div />
           <div>Nom</div>
-          <div>Statut</div>
+          <div className="end">Statut</div>
           <div className="end"> </div>
         </div>
         {groupsOf(lines).map((group) => (
@@ -134,7 +138,8 @@ function GroupBlock({
       {group.lines.length === 0 ? (
         <div className="row" style={{ display: "grid", gridTemplateColumns: COLS }}>
           <div />
-          <div className="nm" style={{ gridColumn: "2 / -1" }}>
+          <div />
+          <div className="nm" style={{ gridColumn: "3 / -1" }}>
             <span className="t">{group.emptyHint}</span>
           </div>
         </div>
@@ -147,6 +152,9 @@ function GroupBlock({
               className="row"
               style={{ display: "grid", gridTemplateColumns: COLS }}
             >
+              <div className="pack-ico" aria-hidden="true">
+                <Ico name={group.icon} className="sm" />
+              </div>
               <div className="num" data-tip={line.modId == null ? "Posé à la main" : undefined}>
                 <Checkbox
                   variant="mod"
@@ -167,7 +175,7 @@ function GroupBlock({
               <div className="nm">
                 <span className="t">{line.name}</span>
               </div>
-              <div className="src">
+              <div className="src end">
                 {line.modId == null ? "Sur disque" : line.installed ? "Installé" : "Archive"}
               </div>
               <div className="end"></div>

@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import {
   getSkseStatus,
-  revealInstanceFolder,
   revealPath,
   type DetectedGame,
   type GamePaths,
@@ -19,7 +18,6 @@ import { useGamePaths } from "../../hooks/useGamePaths";
 type Props = {
   game: DetectedGame;
   loadouts: LoadoutDto[];
-  loadoutId: number | null;
   onUnwired: (label: string) => void;
 };
 
@@ -148,10 +146,9 @@ function installFact(paths: GamePaths | null, pathsError: string | null): Header
 export default function DashboardPage({
   game,
   loadouts,
-  loadoutId,
   onUnwired,
 }: Props) {
-  const gamePaths = useGamePaths(game.id, loadoutId);
+  const gamePaths = useGamePaths(game.id);
   const tracksSkse = game.capabilities.scriptExtender === "SKSE";
   const [skse, setSkse] = useState<SkseStatus | null | undefined>(tracksSkse ? undefined : null);
 
@@ -208,24 +205,11 @@ export default function DashboardPage({
             saveIni={gamePaths.saveIni}
             resetIni={gamePaths.resetIni}
             onError={onUnwired}
-            onOpenPath={
-              loadoutId === null
-                ? undefined
-                : (path) => {
-                    void revealPath(path).catch((e: unknown) =>
-                      onUnwired(e instanceof Error ? e.message : String(e)),
-                    );
-                  }
-            }
-            onOpenInstance={
-              loadoutId === null
-                ? undefined
-                : () => {
-                    void revealInstanceFolder(loadoutId).catch((e: unknown) =>
-                      onUnwired(e instanceof Error ? e.message : String(e)),
-                    );
-                  }
-            }
+            onOpenInstancesDir={(path) => {
+              void revealPath(path).catch((e: unknown) =>
+                onUnwired(e instanceof Error ? e.message : String(e)),
+              );
+            }}
           />
           <VanillaControlSection gameId={game.id} />
         </div>

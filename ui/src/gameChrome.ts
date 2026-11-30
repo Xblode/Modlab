@@ -29,9 +29,12 @@ export type TabId =
 
 export type TabDef = { id: TabId; label: string; icon: string };
 
-/** Tab vocabulary per adapter section, French labels straight from the maquette. */
+/**
+ * Tab vocabulary per adapter section, French labels straight from the maquette.
+ * No entry for `dashboard`: Mon jeu is the game's page, opened from the sidebar,
+ * not a tab of an instance.
+ */
 const TAB_META: Record<string, TabDef> = {
-  dashboard: { id: "dashboard", label: "Mon jeu", icon: "sliders" },
   mods: { id: "mods", label: "Mods", icon: "layers" },
   plugins: { id: "plugins", label: "Plugins", icon: "file" },
   archives: { id: "archives", label: "Archives", icon: "db" },
@@ -44,7 +47,6 @@ const TAB_META: Record<string, TabDef> = {
 };
 
 const FALLBACK_TABS: TabDef[] = [
-  { id: "dashboard", label: "Mon jeu", icon: "sliders" },
   { id: "mods", label: "Mods", icon: "layers" },
   { id: "sante", label: "Santé", icon: "alert" },
 ];
@@ -55,20 +57,6 @@ export function tabsFor(capabilities: GameCapabilities | undefined | null): TabD
   return capabilities.sections
     .map((section) => TAB_META[section])
     .filter((tab): tab is TabDef => tab !== undefined);
-}
-
-/**
- * "Mon jeu" is drawn apart from the other tabs. The others keep the adapter's
- * order as one group; the strip draws a rule immediately before this tab.
- */
-export function splitGameTab(tabs: TabDef[]): { group: TabDef[]; game: TabDef | null } {
-  let game: TabDef | null = null;
-  const group: TabDef[] = [];
-  for (const tab of tabs) {
-    if (tab.id === "dashboard") game = tab;
-    else group.push(tab);
-  }
-  return { group, game };
 }
 
 /**

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   deleteMod,
+  modOtherBranches,
   inspectArchivedMod,
   installArchivedMod,
   installFomod,
@@ -169,7 +170,9 @@ export function useModsSpace(params: UseModsSpaceParams) {
       setToast(
         row.archiveProblem === "incomplete"
           ? `L'archive de « ${row.name} » est incomplète ou abîmée : retélécharge-la.`
-          : `Le fichier de « ${row.name} » est introuvable.`,
+          : row.archiveProblem === "trashed"
+            ? `L'archive de « ${row.name} » est dans la corbeille de ModLab : retélécharge-la.`
+            : `Le fichier de « ${row.name} » est introuvable.`,
       );
       return;
     }
@@ -266,12 +269,22 @@ export function useModsSpace(params: UseModsSpaceParams) {
   async function deleteModRow(row: ModRow) {
     if (!activeLoadout) return;
     try {
+      const elsewhere = await modOtherBranches(row.modId, activeLoadout.id);
       const rows = await deleteMod(row.modId, activeLoadout.id);
       setSnap((s) => (s ? { ...s, entries: rows } : s));
-      setToast(`« ${row.name} » retiré de la liste.`);
+      setToast(
+        elsewhere.length > 0
+          ? `« ${row.name} » retiré de cette branche seulement. Il reste dans : ${elsewhere.join(", ")}.`
+          : `« ${row.name} » retiré de la liste.`,
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
+  }
+
+  function otherBranchesOf(row: ModRow): Promise<string[]> {
+    if (!activeLoadout) return Promise.resolve([]);
+    return modOtherBranches(row.modId, activeLoadout.id);
   }
 
   async function uninstallModRow(row: ModRow) {
@@ -341,6 +354,7 @@ export function useModsSpace(params: UseModsSpaceParams) {
     reassignModTo,
     renameModRow,
     deleteModRow,
+    otherBranchesOf,
     uninstallModRow,
     revealModFolder,
     revealModArchive,

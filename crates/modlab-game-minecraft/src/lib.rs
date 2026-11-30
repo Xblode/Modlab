@@ -184,6 +184,16 @@ impl GameAdapter for MinecraftAdapter {
     fn retract_files(&self, data_root: &Path, mod_id: i64, source: &Path) -> Option<Vec<PathBuf>> {
         install::retract(data_root, mod_id, source)
     }
+
+    fn set_enabled_files(
+        &self,
+        _data_root: &Path,
+        _mod_id: i64,
+        source: &Path,
+        enabled: bool,
+    ) -> Result<Option<modlab_core::game_adapter::EnabledChange>, String> {
+        instance::enabled_change(source, enabled)
+    }
 }
 
 /// Empty directories created with a new Minecraft instance folder.

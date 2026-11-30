@@ -407,13 +407,17 @@ fn against_existing(
 }
 
 /// Run `steps` in one SQL transaction: all of them land, or none does.
-fn in_sql_transaction(core: &Core, steps: impl FnOnce() -> Result<()>) -> Result<()> {
+pub(crate) fn in_sql_transaction<T>(core: &Core, steps: impl FnOnce() -> Result<T>) -> Result<T> {
     core.db.execute("BEGIN", [])?;
     match steps() {
-        Ok(()) => {
-            core.db.execute("COMMIT", [])?;
-            Ok(())
-        }
+        Ok(value) => match core.db.execute("COMMIT", []) {
+            Ok(_) => Ok(value),
+            Err(e) => {
+                // A failed COMMIT leaves the transaction open: close it.
+                let _ = core.db.execute("ROLLBACK", []);
+                Err(e.into())
+            }
+        },
         Err(e) => {
             let _ = core.db.execute("ROLLBACK", []);
             Err(e)

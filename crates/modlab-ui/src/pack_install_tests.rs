@@ -671,12 +671,11 @@ fn way_in_the_browser_download_of_a_big_texture_pack_is_installed() {
     assert_pack_settled(&env, lo, mod_id, "Faithful-64x.zip", "resource");
 }
 
-/// Characterization (C2-0): a pack whose `placed/mod-N.txt` is empty.
-/// Désinstaller sends only the (empty) record to the trash; the placed pack
-/// stays in the instance although the row goes back to archived. Current
-/// behavior, to change in C2a.
+/// C2a: a pack whose `placed/mod-N.txt` is empty. Désinstaller now takes the
+/// pack out of the instance as well as the (empty) record. (Was the C2-0
+/// characterization where only the record left and the pack stayed.)
 #[test]
-fn c2_uninstalling_a_pack_with_an_empty_record_leaves_the_pack_in_the_instance() {
+fn c2_uninstalling_a_pack_with_an_empty_record_trashes_the_pack() {
     let env = env();
     let lo = env.minecraft("Un");
     let mod_id = env.archived(lo, "Faithful.zip", texture_zip);
@@ -694,9 +693,17 @@ fn c2_uninstalling_a_pack_with_an_empty_record_leaves_the_pack_in_the_instance()
 
     commands::mods::run_uninstall(&env.state, mod_id, lo).unwrap();
 
-    assert!(placed.is_file(), "the pack stays in resourcepacks/");
-    assert!(!record.exists(), "only the record went to the trash");
+    assert!(!placed.exists(), "the pack left resourcepacks/");
+    assert!(!record.exists(), "and so did the record");
+    assert!(env.root().join("downloads").join("Faithful.zip").is_file());
     assert_eq!(env.packs(lo)[0].status, "archived");
+    let in_trash = fs::read_dir(env.root().join("trash")).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with("Faithful.zip")
+    });
+    assert!(in_trash, "the pack sits in the internal trash");
 }
 
 /// Characterization (C2-0): with no record at all, the pack is found through

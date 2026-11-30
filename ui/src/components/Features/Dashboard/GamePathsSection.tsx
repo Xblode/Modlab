@@ -27,21 +27,12 @@ function extraSlotDescription(id: string, effective: string | null): string {
   return EXTRA_SLOT_COPY[id] ?? "Chemin déclaré par ce jeu, en plus des dossiers principaux.";
 }
 
+/** A folder that belongs to one instance, not to the game. */
 function isInstanceOwned(path: ManagedPath): boolean {
   return path.update?.via === "instancePathOverride";
 }
 
-function isInstanceRoot(path: ManagedPath): boolean {
-  return path.update?.via === "instancePathOverride" && path.update.slotId === "instance_root";
-}
-
 function managedDescription(path: ManagedPath): string {
-  if (isInstanceRoot(path)) {
-    return "Dossier propre à cette instance. Un renommage ne le déplace pas.";
-  }
-  if (path.update?.via === "instancePathOverride") {
-    return "Un autre dossier remplace celui de l'instance.";
-  }
   if (path.update?.via === "downloadsDirOverride") {
     return "Dossier de ce jeu, sous une racine partagée.";
   }
@@ -180,14 +171,15 @@ export function slotIdsInGamePaths(paths: GamePaths): Set<string> {
 
 /**
  * The folder and ini rows, without the Mon jeu heading. Réglages reuses this.
- * `onOpenInstance` set (Mon jeu): the instance folder is read-only with
- * "Ouvrir le dossier", as are its mods and config folders (`onOpenPath`). Unset (Réglages): nothing owned by an instance is drawn.
+ * What belongs to one instance (its folder, `mods/`, `config/`) is never drawn:
+ * these are the game's rows. `onOpenInstancesDir` set (Mon jeu): a per-instance
+ * game also gets the folder that holds all its instances, read-only with
+ * "Ouvrir le dossier".
  */
 export function GamePathRows({
   gameId,
   paths,
-  onOpenInstance,
-  onOpenPath,
+  onOpenInstancesDir,
   saveManaged,
   resetManaged,
   saveIni,
@@ -196,25 +188,30 @@ export function GamePathRows({
 }: {
   gameId: string;
   paths: GamePaths;
-  onOpenInstance?: () => void;
-  onOpenPath?: (path: string) => void;
+  onOpenInstancesDir?: (path: string) => void;
 } & PathActions) {
-  const inSettings = !onOpenInstance;
-  const openOwned = (path: ManagedPath) => {
-    const target = path.effective;
-    return isInstanceOwned(path) && onOpenPath && target ? () => onOpenPath(target) : undefined;
-  };
-  const shown = (path: ManagedPath) => !(inSettings && isInstanceOwned(path));
-  const showIni = !(inSettings && isInstanceOwned(paths.configDir));
+  const shown = (path: ManagedPath) => !isInstanceOwned(path);
+  const showIni = shown(paths.configDir);
+  const instancesTarget = paths.instancesDir?.effective ?? null;
   return (
     <>
       <div className="settings-group">
         <div className="settings-group-title">Dossiers</div>
+        {paths.instancesDir && onOpenInstancesDir ? (
+          <ManagedRow
+            epoch={`${gameId}:instances`}
+            path={paths.instancesDir}
+            description="Chaque instance de ce jeu a son dossier ici. Ce dossier ne se modifie pas."
+            onOpen={instancesTarget ? () => onOpenInstancesDir(instancesTarget) : undefined}
+            onSave={saveManaged}
+            onReset={resetManaged}
+            onError={onError}
+          />
+        ) : null}
         {shown(paths.gameDir) ? (
           <ManagedRow
             epoch={gameId}
             path={paths.gameDir}
-            onOpen={isInstanceRoot(paths.gameDir) ? onOpenInstance : undefined}
             onSave={saveManaged}
             onReset={resetManaged}
             onError={onError}
@@ -238,7 +235,6 @@ export function GamePathRows({
           <ManagedRow
             epoch={gameId}
             path={paths.modsDir}
-            onOpen={openOwned(paths.modsDir)}
             onSave={saveManaged}
             onReset={resetManaged}
             onError={onError}
@@ -257,7 +253,6 @@ export function GamePathRows({
           <ManagedRow
             epoch={gameId}
             path={paths.configDir}
-            onOpen={openOwned(paths.configDir)}
             onSave={saveManaged}
             onReset={resetManaged}
             onError={onError}
@@ -361,7 +356,8 @@ function ExtraPathSlots({
 }
 
 /**
- * Chemins on Mon jeu: game folder, installed mods, downloads, configs/.ini,
+ * Chemins on Mon jeu (the game's page): game folder or, for a per-instance
+ * game, the folder of all its instances, installed mods, downloads, configs/.ini,
  * plus uncovered adapter slots (launcher exe, etc.).
  * Edit only where `game_paths` / path slots say a command can write.
  * Every row is the field itself: title, short description, path input,
@@ -376,14 +372,12 @@ export function GamePathsSection({
   saveIni,
   resetIni,
   onError,
-  onOpenInstance,
-  onOpenPath,
+  onOpenInstancesDir,
 }: {
   gameId: string;
   paths: GamePaths | null;
   error: string | null;
-  onOpenInstance?: () => void;
-  onOpenPath?: (path: string) => void;
+  onOpenInstancesDir?: (path: string) => void;
 } & PathActions) {
   return (
     <>
@@ -402,8 +396,7 @@ export function GamePathsSection({
             <GamePathRows
               gameId={gameId}
               paths={paths}
-              onOpenInstance={onOpenInstance}
-              onOpenPath={onOpenPath}
+              onOpenInstancesDir={onOpenInstancesDir}
               saveManaged={saveManaged}
               resetManaged={resetManaged}
               saveIni={saveIni}

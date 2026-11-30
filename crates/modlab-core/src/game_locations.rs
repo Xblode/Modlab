@@ -16,7 +16,7 @@ use crate::game_adapter::{
     ModsLocation, PathKind, PathSlot, INSTANCE_ROOT_SLOT,
 };
 use crate::game_paths::require_adapter;
-use crate::instance_root::instance_dirs;
+use crate::instance_root::{instance_dirs, instances_parent};
 use crate::{loadout, Core, Result};
 
 /// How the path was obtained. The UI badges from this, not from whether
@@ -111,6 +111,10 @@ pub struct GamePathsDto {
     /// Launcher or game install kept for information when installs go to a
     /// per-instance folder. `None` when `game_dir` is already that install.
     pub reference_dir: Option<ManagedPathDto>,
+    /// The folder that holds all of this game's instances
+    /// (`<data root>/instances/<game folder>`), for a game that gives each
+    /// instance its own folder; `None` for a shared install. Read-only.
+    pub instances_dir: Option<ManagedPathDto>,
 }
 
 struct Ctx<'a> {
@@ -175,10 +179,19 @@ pub fn game_paths(
         overrides,
     };
     let instance_id = instance_id_for(core, adapter.id(), loadout_id)?;
-    if let (Some(instance_id), InstanceRootPolicy::PerInstanceRoot { .. }) =
-        (instance_id, adapter.instance_root_policy())
-    {
-        return per_instance_paths(&ctx, instance_id);
+    let policy = adapter.instance_root_policy();
+    let instances_dir = match policy {
+        InstanceRootPolicy::PerInstanceRoot { dir_name, .. } => Some(managed_dir(
+            &instances_parent(data_root, dir_name),
+            "instances_dir",
+            "Dossier des instances",
+        )),
+        _ => None,
+    };
+    if let (Some(instance_id), InstanceRootPolicy::PerInstanceRoot { .. }) = (instance_id, policy) {
+        let mut paths = per_instance_paths(&ctx, instance_id)?;
+        paths.instances_dir = instances_dir;
+        return Ok(paths);
     }
     let root = effective_root(&ctx);
     let query = LocationQuery {
@@ -204,6 +217,7 @@ pub fn game_paths(
         config_dir,
         ini_files,
         reference_dir: None,
+        instances_dir,
     })
 }
 
@@ -260,6 +274,7 @@ fn per_instance_paths(ctx: &Ctx<'_>, instance_id: i64) -> Result<GamePathsDto> {
         ),
         ini_files: config_files,
         reference_dir: Some(game_dir(ctx)),
+        instances_dir: None,
     })
 }
 
@@ -862,5 +877,18 @@ mod tests {
             dto.mods_dir.effective.as_deref(),
             Some(custom.join("mods").display().to_string().as_str())
         );
+        // The folder of all instances is named without any instance, and
+        // nothing is created for it.
+        let all = dto.instances_dir.expect("a per-instance game names it");
+        assert!(all.update.is_none());
+        assert!(all
+            .effective
+            .as_deref()
+            .is_some_and(|path| path.contains("instances")));
+        assert!(game_paths(&core, &registry(), data.path(), "owned", None)
+            .unwrap()
+            .instances_dir
+            .is_some());
+        assert!(!data.path().join("instances").exists());
     }
 }

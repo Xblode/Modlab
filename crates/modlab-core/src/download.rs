@@ -199,6 +199,32 @@ pub enum ReconcileOutcome {
     AlreadyDone,
 }
 
+/// Start-up: a ledger row left `queued` or `progress` by a run that ended
+/// mid-transfer (closed, crashed) has no transfer behind it any more, and
+/// would make Supprimer refuse the archive's mod for ever (a transfer counts
+/// as « under way »). Each such row whose mod is not a line still
+/// `downloading` (those are settled by the background pass on the archives,
+/// which knows how whole the file is) is brought to an end state: `archived`
+/// when a file is on its path, `failed` when it is not. Nothing is deleted.
+/// Journaled when it did something; returns how many rows it settled.
+pub(crate) fn settle_interrupted_phases(core: &Core) -> Result<usize> {
+    let stuck = core.select_stuck_download_phases()?;
+    for (id, path) in &stuck {
+        let phase = if file_ready(Path::new(path)) {
+            PHASE_ARCHIVED
+        } else {
+            PHASE_FAILED
+        };
+        core.set_download_phase(*id, phase)?;
+    }
+    if !stuck.is_empty() {
+        let ids: Vec<i64> = stuck.iter().map(|(id, _)| *id).collect();
+        let payload = serde_json::json!({ "downloads": ids });
+        core.log_event("downloads.phases_settled", &payload.to_string())?;
+    }
+    Ok(stuck.len())
+}
+
 /// Disk safety net: if the destination file is present and non-empty, promote
 /// to archived; if `give_up` and still missing, fail the transfer. Never
 /// inserts a second capture.
@@ -1155,13 +1181,6 @@ pub fn mark_installed(core: &Core, mod_id: i64, source_path: &Path) -> Result<()
     Ok(())
 }
 
-/// Point an installed mod at a new on-disk location after a rename the
-/// adapter already performed. Does not change status or `installed_at`.
-pub fn relocate_source(core: &Core, mod_id: i64, source_path: &Path) -> Result<()> {
-    core.update_mod_source_path(mod_id, &source_path.display().to_string())?;
-    Ok(())
-}
-
 /// Store a version parsed from a file name, but leave one that is already
 /// set. An empty string is ignored. A missing row updates nothing.
 pub fn set_version_if_empty(core: &Core, mod_id: i64, version: &str) -> Result<()> {
@@ -1210,11 +1229,10 @@ pub fn rename(core: &Core, mod_id: i64, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Soft-delete a mod: it disappears from every loadout table it's in, but
-/// nothing on disk (extracted files, the archive) or in its own history is
-/// destroyed — per the project's "internal trash, never real deletion" rule.
-/// There is no restore path exposed yet (unlike a loadout's trash), only the
-/// safety guarantee that this never throws bytes away.
+/// Soft-delete the row only, for tests that need a hidden mod. Nothing on
+/// disk moves, which is exactly why production code does not call it:
+/// Supprimer is [`crate::mod_lifecycle::remove`].
+#[cfg(test)]
 pub fn remove(core: &Core, mod_id: i64) -> Result<()> {
     let (name, ..) = core
         .select_mod_archive(mod_id)?
@@ -1222,33 +1240,6 @@ pub fn remove(core: &Core, mod_id: i64) -> Result<()> {
     core.soft_delete_mod(mod_id)?;
     let mut tx = Transaction::new(core, "mod.remove");
     tx.step(format!("« {name} » retiré de la liste (récupérable)"));
-    tx.commit()?;
-    Ok(())
-}
-
-/// Revert an installed mod back to `archived`, ready to be re-extracted —
-/// the caller is responsible for actually clearing the extracted copy on
-/// disk first (a plain derived folder, not the mod's real asset; the archive
-/// is). Refuses anything not currently installed, and anything with no
-/// archive to fall back to — reverting would otherwise leave a mod with no
-/// usable source at all.
-pub fn uninstall(core: &Core, mod_id: i64) -> Result<()> {
-    let (name, status, archive_path) = core
-        .select_mod_archive(mod_id)?
-        .ok_or_else(|| CoreError::Message(format!("mod {mod_id} introuvable")))?;
-    if status != crate::loadout::STATUS_INSTALLED {
-        return Err(CoreError::Message(format!(
-            "« {name} » n'est pas installé (statut : {status})"
-        )));
-    }
-    if archive_path.is_none() {
-        return Err(CoreError::Message(format!(
-            "« {name} » n'a pas d'archive source enregistrée — rien à quoi revenir"
-        )));
-    }
-    core.set_mod_archived(mod_id)?;
-    let mut tx = Transaction::new(core, "mod.uninstall");
-    tx.step(format!("« {name} » désinstallé, revenu à l'état d'archive"));
     tx.commit()?;
     Ok(())
 }
@@ -1602,52 +1593,6 @@ mod tests {
             core.select_mod_archive(mod_id).unwrap().is_some(),
             "row still exists"
         );
-    }
-
-    #[test]
-    fn uninstalling_reverts_to_archived_and_repoints_the_source() {
-        let core = Core::open_in_memory().unwrap();
-        let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
-        let dl = capture(
-            &core,
-            "https://example.test/x",
-            "lux.7z",
-            Path::new("F:/ModLab/downloads/lux.7z"),
-            None,
-        )
-        .unwrap()
-        .id();
-        let mod_id = attach_to_loadout(&core, dl, lo.id, None).unwrap();
-        mark_installed(&core, mod_id, Path::new("F:/ModLab/mods/lux")).unwrap();
-
-        uninstall(&core, mod_id).unwrap();
-
-        let rows = loadout::entries(&core, lo.id).unwrap();
-        assert_eq!(rows[0].status, loadout::STATUS_ARCHIVED);
-        assert_eq!(
-            rows[0].source_path,
-            PathBuf::from("F:/ModLab/downloads/lux.7z")
-        );
-    }
-
-    #[test]
-    fn uninstalling_an_archived_mod_is_refused() {
-        let core = Core::open_in_memory().unwrap();
-        let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
-        let dl = capture(
-            &core,
-            "https://example.test/x",
-            "lux.7z",
-            Path::new("lux.7z"),
-            None,
-        )
-        .unwrap()
-        .id();
-        let mod_id = attach_to_loadout(&core, dl, lo.id, None).unwrap();
-
-        let err = uninstall(&core, mod_id).unwrap_err();
-
-        assert!(err.to_string().contains("installé"), "{err}");
     }
 
     #[test]
@@ -2174,33 +2119,6 @@ mod tests {
         assert_eq!(trashed.len(), 1);
         assert!(trashed[0].to_string_lossy().ends_with("-lux (2).7z"));
         assert_eq!(std::fs::read(&trashed[0]).unwrap(), b"seven-bytes");
-    }
-
-    /// Characterization (AP0): removing a mod hides the row but leaves the
-    /// archive and the extracted `mods/<id>` folder on disk (what
-    /// `delete_mod` does for Skyrim). Current behavior, to change in C2.
-    #[test]
-    fn removing_a_mod_leaves_its_archive_and_extracted_folder_on_disk() {
-        let core = Core::open_in_memory().unwrap();
-        let lo = loadout::create(&core, "skyrimse", "Main").unwrap();
-        let data_root = tempfile::tempdir().unwrap();
-        let archive = data_root.path().join("downloads").join("lux.7z");
-        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
-        std::fs::write(&archive, b"seven-bytes").unwrap();
-        let started = begin(&core, "https://example.test/x", "lux.7z", &archive, lo.id).unwrap();
-        complete(&core, started.download_id, Some(11), None, None).unwrap();
-        let extracted = crate::install::mod_dir(data_root.path(), started.mod_id);
-        std::fs::create_dir_all(&extracted).unwrap();
-        std::fs::write(extracted.join("lux.esp"), b"plugin").unwrap();
-        mark_installed(&core, started.mod_id, &extracted).unwrap();
-
-        remove(&core, started.mod_id).unwrap();
-
-        assert!(loadout::entries(&core, lo.id).unwrap().is_empty());
-        // Current behavior, to change in C2: nothing is removed from disk.
-        assert!(archive.is_file(), "the archive stays on disk");
-        assert!(extracted.join("lux.esp").is_file(), "mods/<id> stays too");
-        assert_eq!(list(&core).unwrap().len(), 1, "the ledger row stays");
     }
 
     #[test]

@@ -71,6 +71,13 @@ fn is_forbidden(ch: char) -> bool {
     matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
 }
 
+/// The folder that holds every instance of a game that gives each one its own
+/// folder: `<data root>/instances/<dir_name>`. Read-only, creates nothing.
+#[must_use]
+pub fn instances_parent(data_root: &Path, dir_name: &str) -> PathBuf {
+    data_root.join("instances").join(dir_name)
+}
+
 /// The folder already stored for this instance. Does not assign one.
 pub fn stored_instance_root(core: &Core, instance_id: i64) -> Result<Option<PathBuf>> {
     Ok(core
@@ -412,7 +419,7 @@ pub fn ensure_instance_root(
         return Ok(Some(path));
     }
 
-    let parent = data_root.join("instances").join(dir_name);
+    let parent = instances_parent(data_root, dir_name);
     let taken = core.stored_instance_roots()?;
     let path = allocate_folder(&parent, &instance_slug(&row.name), &taken);
     create_layout(&path, subdirs)?;

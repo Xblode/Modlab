@@ -1,4 +1,4 @@
-import { splitGameTab, type TabDef, type TabId } from "../../../gameChrome";
+import type { TabDef, TabId } from "../../../gameChrome";
 import { Ico } from "../../../Ico";
 
 /**
@@ -18,11 +18,10 @@ export function TabStrip({
   modCount: number;
   onSelect: (tab: TabId) => void;
 }) {
-  const { group, game } = splitGameTab(tabs);
   return (
     <div className="tabs" role="tablist">
       <div className="tabs-l">
-        {group.map((t) => (
+        {tabs.map((t) => (
           <TabButton
             key={t.id}
             tab={t}
@@ -31,15 +30,6 @@ export function TabStrip({
             onSelect={onSelect}
           />
         ))}
-        {game && group.length > 0 ? <span className="tab-sep" aria-hidden="true" /> : null}
-        {game ? (
-          <TabButton
-            tab={game}
-            currentTab={currentTab}
-            modCount={modCount}
-            onSelect={onSelect}
-          />
-        ) : null}
       </div>
     </div>
   );

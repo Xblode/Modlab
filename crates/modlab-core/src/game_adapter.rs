@@ -1028,6 +1028,36 @@ pub trait GameAdapter: Send + Sync {
     ) -> Option<Vec<PathBuf>> {
         None
     }
+
+    /// Put the files of an installed mod in the state `enabled` asks for, and
+    /// say what was done. Called by [`crate::mod_lifecycle::set_enabled`] for
+    /// the line whose files are at `source` (its `source_path`).
+    ///
+    /// `Ok(None)` (the default) means the enabled flag is all there is: the
+    /// game's files do not change (Skyrim: the virtual file view reads the
+    /// flag; a loader line or a pack has no file to rename), or they are
+    /// already right. `Ok(Some(..))` means the adapter already renamed the
+    /// files and lists the renames so the Core can undo them if a later step
+    /// fails, plus the `source` the row must point at from now on.
+    fn set_enabled_files(
+        &self,
+        _data_root: &Path,
+        _mod_id: i64,
+        _source: &Path,
+        _enabled: bool,
+    ) -> Result<Option<EnabledChange>, String> {
+        Ok(None)
+    }
+}
+
+/// What [`GameAdapter::set_enabled_files`] did on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnabledChange {
+    /// The path the row's `source_path` must hold afterwards.
+    pub source: PathBuf,
+    /// Every rename done, `(from, to)`, in order. The Core puts them back
+    /// (in reverse) when a later step fails.
+    pub renames: Vec<(PathBuf, PathBuf)>,
 }
 
 #[cfg(test)]

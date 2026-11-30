@@ -944,6 +944,7 @@ pub fn run() {
             commands::mods::game_categories,
             commands::mods::rename_mod,
             commands::mods::delete_mod,
+            commands::mods::mod_other_branches,
             commands::mods::uninstall_mod,
             commands::browser::reveal_path,
             commands::browser::reveal_instance_folder,

@@ -63,6 +63,8 @@ type Props = {
   onToggleFavorite: (loadoutId: number) => void;
   onPickLoadout: (loadoutId: number) => void;
   onPickGame: (gameId: string) => void;
+  /** Game whose page (Mon jeu) is on screen, or null. */
+  gamePageId: string | null;
   onToggleExpanded: (gameId: string) => void;
   onAddGame: () => void;
   onPlay: () => void;
@@ -136,6 +138,7 @@ export function Sidebar({
   onToggleFavorite,
   onPickLoadout,
   onPickGame,
+  gamePageId,
   onToggleExpanded,
   onAddGame,
   onPlay,
@@ -256,7 +259,9 @@ export function Sidebar({
             loadouts={loadouts}
             expanded={expanded}
             activeLoadoutId={activeLoadout?.id}
-            activeInstanceId={activeLoadout?.instanceId}
+            // The row background follows the page on screen: the game's page lights only
+            // the game's row, an instance page only the instance's.
+            activeInstanceId={gamePageId ? undefined : activeLoadout?.instanceId}
             categoryCounts={categoryCounts}
             categoryCatalog={categoryCatalog}
             activeCategory={activeCategory}
@@ -267,6 +272,8 @@ export function Sidebar({
             onToggleFavorite={onToggleFavorite}
             onPickLoadout={onPickLoadout}
             onToggleExpanded={onToggleExpanded}
+            onPickGame={onPickGame}
+            gamePageId={gamePageId}
             onAddGame={onAddGame}
             onRenameLoadout={onRenameLoadoutById}
             onSetLoadoutChannel={onSetLoadoutChannelById}

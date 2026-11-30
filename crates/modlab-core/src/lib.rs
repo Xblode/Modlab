@@ -34,6 +34,7 @@ pub mod install_flow;
 pub mod instance_root;
 pub mod loadout;
 pub mod mod_config;
+pub mod mod_lifecycle;
 pub mod mod_measure;
 pub mod mod_meta;
 pub mod mod_table;
@@ -472,6 +473,10 @@ impl Core {
         // at every start unless the file changes. Additive, nullable.
         self.add_column_if_missing("archive", "judged_size", "INTEGER")?;
         self.add_column_if_missing("archive", "judged_mtime", "INTEGER")?;
+        // Where the file sits in the internal trash once the archive is
+        // `trashed` (C2a: Supprimer, when no instance uses it any more).
+        // Additive, nullable: a later step can bring the file back from it.
+        self.add_column_if_missing("archive", "trashed_to", "TEXT")?;
         self.add_column_if_missing("mod_", "archive_id", "INTEGER REFERENCES archive(id)")?;
         self.add_column_if_missing("download", "archive_id", "INTEGER REFERENCES archive(id)")?;
         // Which page the mod's archive belongs to (`mods` | `packs` | `unclassified`,
@@ -488,6 +493,9 @@ impl Core {
         // A verification the previous run did not finish must not leave a row
         // stuck in `hashing` (and its mod uninstallable).
         archives::recover_interrupted(self)?;
+        // A transfer the previous run did not finish must not leave a ledger
+        // row `queued` or `progress` (and its mod impossible to remove).
+        download::settle_interrupted_phases(self)?;
         Ok(())
     }
 
@@ -1301,10 +1309,62 @@ impl Core {
         Ok(())
     }
 
+    /// The branches (any instance, a branch or instance in the trash too:
+    /// bringing it back must find its mods) other than `except_loadout_id`
+    /// that still list `mod_id`. A fork copies entries but shares the `mod_`
+    /// row, so these branches share its files and its archive.
+    pub(crate) fn select_other_loadouts_listing(
+        &self,
+        mod_id: i64,
+        except_loadout_id: i64,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = self.db.prepare(
+            "SELECT DISTINCT loadout_id FROM loadout_entry \
+             WHERE mod_id = ?1 AND loadout_id <> ?2 ORDER BY loadout_id",
+        )?;
+        let ids = stmt
+            .query_map((mod_id, except_loadout_id), |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
+    /// Take one mod out of one branch's list. The `mod_` row is not touched.
+    pub(crate) fn delete_loadout_entry(&self, loadout_id: i64, mod_id: i64) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM loadout_entry WHERE loadout_id = ?1 AND mod_id = ?2",
+            (loadout_id, mod_id),
+        )?;
+        Ok(())
+    }
+
+    /// Ledger rows still `queued` or `progress` whose mod is not a live line
+    /// in the `downloading` state: `(id, path)`.
+    pub(crate) fn select_stuck_download_phases(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id, path FROM download \
+             WHERE phase IN ('queued', 'progress') \
+               AND NOT EXISTS (SELECT 1 FROM mod_ WHERE mod_.id = download.mod_id \
+                               AND mod_.status = 'downloading' AND mod_.deleted_at IS NULL) \
+             ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Undo [`Core::soft_delete_mod`]: the row is listed again. Used only to
+    /// put things back when a removal failed after the row was hidden.
+    pub(crate) fn restore_mod(&self, mod_id: i64) -> Result<()> {
+        self.db
+            .execute("UPDATE mod_ SET deleted_at = NULL WHERE id = ?1", [mod_id])?;
+        Ok(())
+    }
+
     /// Revert an installed mod back to `archived`, pointing `source_path` at
     /// the archive again — the mirror of `set_mod_installed`. Only touches
     /// rows that actually have an `archive_path` to fall back to; the caller
-    /// (`download::uninstall`) is the one that checks that before calling
+    /// (`install::uninstall_mod`) is the one that checks that before calling
     /// this, but the `WHERE` guard keeps this safe to call on its own too.
     pub(crate) fn set_mod_archived(&self, mod_id: i64) -> Result<()> {
         self.db.execute(
@@ -1903,7 +1963,9 @@ mod tests {
                     "first_seen_at",
                     // AP3: what the background pass remembers of a judged file.
                     "judged_size",
-                    "judged_mtime"
+                    "judged_mtime",
+                    // C2a: where a trashed archive sits in the internal trash.
+                    "trashed_to"
                 ]
             );
             let download = columns(&core, "download");

@@ -114,7 +114,9 @@ function modStateKind(
   if (row.status === "downloading") return "downloading";
   if (row.status === "archived") {
     if (row.verifying) return "verifying";
-    if (row.archiveProblem === "incomplete") return "redownload";
+    if (row.archiveProblem === "incomplete" || row.archiveProblem === "trashed") {
+      return "redownload";
+    }
     if (row.archiveProblem === "missing") return "lost";
     if (row.unclassified) return "unclassified";
     return "archived";
@@ -240,6 +242,8 @@ type Props = {
   dependencies: Map<number, ResolvedDependency[]> | null;
   onRename: (row: ModRow, name: string) => void;
   onDelete: (row: ModRow) => void;
+  /** Other branches (any instance) that still list the mod; read before Supprimer. */
+  otherBranchesOf: (row: ModRow) => Promise<string[]>;
   onUninstall: (row: ModRow) => void;
   onRevealFolder: (row: ModRow) => void;
   onRevealArchive: (row: ModRow) => void;
@@ -268,6 +272,7 @@ export function ModTable({
   dependencies,
   onRename,
   onDelete,
+  otherBranchesOf,
   onUninstall,
   onRevealFolder,
   onRevealArchive,
@@ -391,6 +396,22 @@ export function ModTable({
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [nameDraft, setNameDraft] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<ModRow | null>(null);
+  /** Where the mod to delete stays; `null` while it is being read. */
+  const [deleteElsewhere, setDeleteElsewhere] = useState<string[] | null>(null);
+  const otherBranchesRef = useRef(otherBranchesOf);
+  otherBranchesRef.current = otherBranchesOf;
+  useEffect(() => {
+    setDeleteElsewhere(null);
+    if (!confirmDelete) return;
+    let live = true;
+    otherBranchesRef
+      .current(confirmDelete)
+      .then((names) => live && setDeleteElsewhere(names))
+      .catch(() => live && setDeleteElsewhere([]));
+    return () => {
+      live = false;
+    };
+  }, [confirmDelete]);
 
   // ---- Reordering: pointer drag on the grip, or Alt+Up/Down/Home/End on a row ----
   const [drag, setDrag] = useState<Drag | null>(null);
@@ -713,9 +734,11 @@ export function ModTable({
                           ? "Vérification en cours : installation indisponible"
                           : m.archiveProblem === "incomplete"
                             ? "Archive incomplète : à retélécharger, installation indisponible"
-                            : m.archiveProblem === "missing"
-                              ? "Fichier introuvable : installation indisponible"
-                              : "Installer l’archive"
+                            : m.archiveProblem === "trashed"
+                              ? "Archive dans la corbeille : à retélécharger, installation indisponible"
+                              : m.archiveProblem === "missing"
+                                ? "Fichier introuvable : installation indisponible"
+                                : "Installer l’archive"
                     }
                     disabled={installing || m.verifying || m.archiveProblem != null}
                     onClick={(e) => {
@@ -965,7 +988,11 @@ export function ModTable({
       {confirmDelete ? (
         <ConfirmDialog
           title="Supprimer le mod"
-          body={`« ${confirmDelete.name} » sera retiré de la liste. Ses fichiers et son archive restent sur le disque — il n'y a juste pas encore d'écran pour le restaurer.`}
+          body={
+            deleteElsewhere && deleteElsewhere.length > 0
+              ? `« ${confirmDelete.name} » sera retiré de cette branche seulement. Il reste dans : ${deleteElsewhere.join(", ")}. Ses fichiers et son archive ne bougent pas.`
+              : "Les fichiers installés et l'archive iront dans la corbeille de ModLab. L'archive reste si une autre instance s'en sert."
+          }
           confirmLabel="Supprimer"
           danger
           onConfirm={() => onDelete(confirmDelete)}
