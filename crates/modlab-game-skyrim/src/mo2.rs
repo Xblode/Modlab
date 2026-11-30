@@ -153,11 +153,21 @@ pub fn import_into(
             more
         ));
     }
-    let created = loadout::create(core, crate::SkyrimAdapter.id(), loadout_name)
-        .map_err(|e| e.to_string())?;
-    let imported = loadout::import_mods(core, created.id, &entries).map_err(|e| e.to_string())?;
-    remember_known_archives(core, profile_dir, &entries)?;
-    Ok((created, imported))
+    // One transaction: the instance, its mods and the archive sizes land
+    // together or not at all. Skyrim keeps a shared install, so there is no
+    // folder to create, and MO2's files are only read.
+    modlab_core::instance_root::create_instance(
+        core,
+        None,
+        crate::SkyrimAdapter.id(),
+        loadout_name,
+        |core, created| {
+            let imported = loadout::import_mods(core, created.id, &entries)?;
+            remember_known_archives(core, profile_dir, &entries)?;
+            Ok(imported)
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// `meta.ini`'s `installationFile`, when that path is a real file: the
@@ -168,13 +178,12 @@ fn remember_known_archives(
     core: &Core,
     profile_dir: &Path,
     entries: &[modlab_core::loadout::ImportEntry],
-) -> Result<(), String> {
+) -> modlab_core::Result<()> {
     for entry in entries {
         let Some(len) = installation_file_len(&entry.source_path, profile_dir) else {
             continue;
         };
-        modlab_core::mod_measure::set_size_for_source(core, &entry.source_path, len)
-            .map_err(|e| e.to_string())?;
+        modlab_core::mod_measure::set_size_for_source(core, &entry.source_path, len)?;
     }
     Ok(())
 }
@@ -609,5 +618,56 @@ mod tests {
         let conflicts = modlab_core::conflicts::find_conflicts(&mod_files);
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].winner().1, "Winner");
+    }
+
+    #[test]
+    fn importing_twice_under_one_name_is_refused_and_touches_no_mo2_file() {
+        let core = Core::open_in_memory().unwrap();
+        let (profile, mods) = fake_instance();
+
+        let (first, imported) = import_into(&core, profile.path(), mods.path(), "Main").unwrap();
+        let events = core.event_count().unwrap();
+        let before = (walk(profile.path()), walk(mods.path()));
+        let second = import_into(&core, profile.path(), mods.path(), "main");
+
+        assert!(second.unwrap_err().contains("déjà ce nom"));
+        let live = loadout::list(&core).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].instance_id, first.instance_id);
+        assert_eq!(
+            loadout::entries(&core, first.id).unwrap().len(),
+            imported,
+            "no orphan rows"
+        );
+        assert_eq!(core.event_count().unwrap(), events);
+        assert_eq!(before, (walk(profile.path()), walk(mods.path())));
+    }
+
+    /// Every file under `dir` with its length, sorted: a cheap "nothing moved".
+    fn walk(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(walk(&path));
+            } else {
+                let len = fs::metadata(&path).unwrap().len();
+                out.push((path, len));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_imported_leaves_no_instance() {
+        let core = Core::open_in_memory().unwrap();
+        let (profile, _) = fake_instance();
+        let empty_mods = tempfile::tempdir().unwrap();
+
+        assert!(import_into(&core, profile.path(), empty_mods.path(), "Main").is_err());
+
+        assert!(loadout::list(&core).unwrap().is_empty());
+        assert_eq!(core.event_count().unwrap(), 0);
     }
 }

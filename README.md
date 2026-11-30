@@ -77,7 +77,7 @@ cargo run -p modlab-cli -- mc-scan fixtures/fake-minecraft
 ```
 
 - `mc-scan` liste les mods d'une instance Minecraft ; ici, sur le faux jeu de test (lecture seule).
-- Sans `--data-root`, la CLI écrit dans le dossier d'essai `.modlab-dev`, jamais dans `F:\ModLab`.
+- `--data-root <dossier>` (ou la variable `MODLAB_DATA_ROOT`) est obligatoire pour la CLI : elle ne devine aucun dossier.
 - Attention : `usvfs-check` et `skse-launch` agissent sur le vrai Skyrim (`skse-launch` ouvre le jeu) ; ne les lancer que volontairement.
 
 ### Tester

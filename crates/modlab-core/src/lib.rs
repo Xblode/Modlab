@@ -18,6 +18,7 @@ pub mod archive;
 pub mod archives;
 pub mod branch_sync;
 pub mod conflicts;
+pub mod data_move;
 pub mod data_root;
 mod db_backup;
 pub mod dependencies;
@@ -34,6 +35,7 @@ pub mod game_locations;
 pub mod game_paths;
 pub mod install;
 pub mod install_flow;
+pub mod instance_move;
 pub mod instance_root;
 pub mod loadout;
 pub mod mod_config;
@@ -41,8 +43,11 @@ pub mod mod_lifecycle;
 pub mod mod_measure;
 pub mod mod_meta;
 pub mod mod_table;
+pub mod move_marker;
+pub mod path_repair;
 pub mod progress;
 pub mod redownload;
+pub mod relocate;
 pub mod store;
 pub mod transaction;
 pub mod trash;
@@ -755,6 +760,17 @@ impl Core {
             )
             .optional()
             .map_err(CoreError::from)
+    }
+
+    /// Run `work` inside one SQL transaction: everything it writes through
+    /// this `Core` (rows and journal entries) is committed together when it
+    /// returns `Ok`, and rolled back together when it returns `Err`. Not
+    /// re-entrant (SQLite has no nested transaction here).
+    pub(crate) fn atomically<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let tx = self.db.unchecked_transaction()?;
+        let out = work()?;
+        tx.commit()?;
+        Ok(out)
     }
 
     /// Insert an instance. Branches are inserted separately and point here.

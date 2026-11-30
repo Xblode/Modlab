@@ -181,8 +181,14 @@ impl GameAdapter for MinecraftAdapter {
         install::prepare(job)
     }
 
-    fn retract_files(&self, data_root: &Path, mod_id: i64, source: &Path) -> Option<Vec<PathBuf>> {
-        install::retract(data_root, mod_id, source)
+    fn retract_files(
+        &self,
+        data_root: &Path,
+        mod_id: i64,
+        source: &Path,
+        instance_root: Option<&Path>,
+    ) -> Option<Vec<PathBuf>> {
+        install::retract(data_root, mod_id, source, instance_root)
     }
 
     fn enabled_once_installed(&self) -> bool {

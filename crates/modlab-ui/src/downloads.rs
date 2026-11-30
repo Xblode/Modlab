@@ -172,19 +172,38 @@ fn unique_destination(dir: &Path, file_name: &str) -> PathBuf {
 
 /// Redirect the browser's own download into ModLab's downloads folder, and
 /// when an instance is on screen file a `downloading` mod into it immediately.
-pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
+///
+/// `false`: the download is refused (a move of folders is running) and the
+/// caller must cancel it; the shell is told why.
+pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) -> bool {
     let Some(state) = webview.try_state::<AppState>() else {
-        return;
+        return true;
     };
+    if let Err(message) = state.refuse_if_moving() {
+        let file_name = destination
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "telechargement".to_string());
+        eprintln!("[dl] téléchargement refusé pendant un déplacement : {url}");
+        let _ = webview.app_handle().emit(
+            "download://failed",
+            DownloadFailed {
+                file_name,
+                loadout_id: None,
+                message,
+            },
+        );
+        return false;
+    }
     forget_cancelled(url);
     // Same URL already in flight (double DownloadStarting / redirect echo):
     // reuse that row and path — a second `begin` would leave a stuck twin.
     if let Some(existing) = peek_in_flight_by_url(&state, url) {
         *destination = existing.path;
-        return;
+        return true;
     }
     let Ok(core) = state.core.lock() else {
-        return;
+        return true;
     };
     let root = resolve_downloads_root(&core, &state.data_root);
     drop(core);
@@ -194,7 +213,7 @@ pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
     if std::fs::create_dir_all(&dir).is_err() {
         // Leave the browser's own destination alone rather than pointing it
         // at a folder that could not be created.
-        return;
+        return true;
     }
     let file_name = destination
         .file_name()
@@ -217,7 +236,7 @@ pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
     // when the CDN URL no longer matches the first begin.
     if let Some(loadout_id) = loadout_id {
         let Ok(core) = state.core.lock() else {
-            return;
+            return true;
         };
         if let Ok(Some((download_id, path))) =
             download::in_progress_named_in_loadout(&core, &final_name, loadout_id)
@@ -235,7 +254,7 @@ pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
                     expected_size: None,
                 },
             );
-            return;
+            return true;
         }
         drop(core);
     }
@@ -263,11 +282,11 @@ pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
         // No instance on screen: the file still lands in the downloads
         // folder, and `on_finished` files an unfiled capture as before.
         // The page snapshot stays in `pending_origins` until then.
-        return;
+        return true;
     };
     let started = {
         let Ok(core) = state.core.lock() else {
-            return;
+            return true;
         };
         download::begin_with_origin(&core, url, &final_name, destination, loadout_id, &origin)
     };
@@ -302,6 +321,7 @@ pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
             eprintln!("[dl] pas de ligne au démarrage de {url} : {e}");
         }
     }
+    true
 }
 
 /// Emitted when a download the human clicked was cancelled before any byte
@@ -699,6 +719,20 @@ fn finish(app: &AppHandle, url: &str, path: Option<PathBuf>, success: bool, mode
     // report is not a failure, and it has no row to promote or abandon.
     if consume_cancelled(url) {
         eprintln!("[dl] fin d'un transfert annulé ignorée : {url}");
+        return;
+    }
+    // While a move carries the folders (or the database), nothing is filed: the
+    // file stays in the downloads folder, as downloaded.
+    if let Err(message) = state.refuse_if_moving() {
+        eprintln!("[dl] rangement refusé pendant un déplacement : {url}");
+        let _ = app.emit(
+            "download://failed",
+            DownloadFailed {
+                file_name: event_file_name(path.as_deref(), None, url),
+                loadout_id: None,
+                message,
+            },
+        );
         return;
     }
     let pending = match mode {

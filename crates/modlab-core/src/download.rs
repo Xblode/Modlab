@@ -146,6 +146,8 @@ pub fn capture_unmerged_with_origin(
     size_bytes: Option<i64>,
     origin: Option<&DownloadOrigin>,
 ) -> Result<CaptureOutcome> {
+    // A stored path is always a full path, whatever folder the client runs in.
+    let path = &crate::data_root::absolute(path)?;
     let id = core.insert_download(
         url,
         file_name,
@@ -2498,5 +2500,44 @@ mod tests {
             Some(started_at.as_str()),
             "the date stamped at the start stays: the old capture is not this mod's"
         );
+    }
+
+    /// Removes a relative scratch folder (relative to the test's working
+    /// directory) when the test ends, even if an assertion fails.
+    struct RelativeScratch(PathBuf);
+
+    impl Drop for RelativeScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A relative path never reaches the database: the paths it stores
+    /// (`mod_.source_path`, `archive.path`) are full paths (D2).
+    #[test]
+    fn a_relative_data_root_stores_absolute_archive_paths() {
+        let core = Core::open_in_memory().unwrap();
+        let root = PathBuf::from(format!("modlab-d0-rel-dl-{}", std::process::id()));
+        let _cleanup = RelativeScratch(root.clone());
+        let downloads = root.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let file = downloads.join("lux.7z");
+        std::fs::write(&file, b"archive").unwrap();
+        assert!(file.is_relative());
+        let created = loadout::create(&core, "skyrimse", "Rel").unwrap();
+
+        let id = capture(&core, "https://example.test/lux", "lux.7z", &file, None)
+            .unwrap()
+            .id();
+        let mod_id = attach_to_loadout(&core, id, created.id, None).unwrap();
+
+        let rows = loadout::entries(&core, created.id).unwrap();
+        let row = rows.iter().find(|row| row.mod_id == mod_id).unwrap();
+        let full = crate::data_root::absolute(&file).unwrap();
+        assert!(row.source_path.is_absolute(), "{:?}", row.source_path);
+        assert_eq!(row.source_path, full);
+        let archive = archives::for_mod(&core, mod_id).unwrap().unwrap();
+        assert!(archive.path.is_absolute(), "{:?}", archive.path);
+        assert_eq!(archive.path, full);
     }
 }

@@ -61,9 +61,26 @@ fn push_existing_root(roots: &mut Vec<PathBuf>, path: &Path) {
     }
 }
 
+/// An instance folder is a zone of its own, wherever it sits (another disk
+/// included). Unlike [`push_existing_root`] the folder itself is kept even if
+/// it is not on disk (yet), never its parent; a disk root is no instance
+/// folder and is refused.
+fn push_instance_root(roots: &mut Vec<PathBuf>, path: &Path) {
+    let Ok(canon) = canonicalize_path(path) else {
+        return;
+    };
+    if canon.file_name().is_none() || canon.is_file() {
+        return;
+    }
+    if !roots.iter().any(|r| r == &canon) {
+        roots.push(canon);
+    }
+}
+
 /// Roots a WebView-supplied path may sit under: ModLab data, the user
 /// profile, LocalAppData, detected game installs, human root overrides,
-/// and the downloads root (default or overridden).
+/// the downloads root (default or overridden), and the folder of every
+/// instance (stored or forced by a human).
 pub(crate) fn known_roots(data_root: &Path, core: Option<&Core>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     push_existing_root(&mut roots, data_root);
@@ -99,6 +116,19 @@ pub(crate) fn known_roots(data_root: &Path, core: Option<&Core>) -> Vec<PathBuf>
         }
     }
     if let Some(core) = core {
+        let mut seen = std::collections::HashSet::new();
+        for branch in modlab_core::loadout::list(core).unwrap_or_default() {
+            if !seen.insert(branch.instance_id) {
+                continue;
+            }
+            if let Ok(paths) =
+                modlab_core::instance_root::instance_root_paths(core, branch.instance_id)
+            {
+                for path in [paths.detected, paths.override_path].into_iter().flatten() {
+                    push_instance_root(&mut roots, &path);
+                }
+            }
+        }
         let downloads = downloads::resolve_downloads_root(core, data_root);
         push_existing_root(&mut roots, &downloads);
         if let Ok(Some(over)) = core.game_path_override(SETTINGS_SCOPE, DOWNLOADS_DIR_SLOT) {
@@ -419,5 +449,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// An instance folder forced elsewhere (`instance_path_override`), on
+    /// another disk for instance, is a zone like the others: `reveal_path`
+    /// (through `known_roots`) and `reveal_instance_folder` (same test, see
+    /// `commands::browser`) accept it, and nothing outside it by the way.
+    #[test]
+    fn an_instance_folder_outside_the_usual_zones_is_accepted_by_the_zone_test() {
+        let core = Core::open_in_memory().unwrap();
+        let data = scratch("zone-instance-data");
+        let created = modlab_core::loadout::create(&core, "minecraft", "Elsewhere").unwrap();
+        // Not under the temp folder, the user profile or LocalAppData; never
+        // created on disk, so nothing outside the repo scratch is touched.
+        let elsewhere = if cfg!(windows) {
+            PathBuf::from(r"C:\modlab-d0-outside-zones\instance")
+        } else {
+            PathBuf::from("/modlab-d0-outside-zones/instance")
+        };
+        core.set_instance_path_override(
+            created.instance_id,
+            modlab_core::game_adapter::INSTANCE_ROOT_SLOT,
+            &elsewhere.display().to_string(),
+        )
+        .unwrap();
+
+        let target = crate::paths::install_target_for_loadout(&core, &data, created.id)
+            .unwrap()
+            .expect("Minecraft has a per-instance folder");
+        assert_eq!(
+            target.instance_root, elsewhere,
+            "the override is the folder"
+        );
+
+        let roots = known_roots(&data, Some(&core));
+        assert!(ensure_under_roots(&target.instance_root, &roots).is_ok());
+        assert!(ensure_under_roots(&elsewhere.join("mods"), &roots).is_ok());
+        // Only that folder: not its parent, not a sibling.
+        let parent = elsewhere.parent().unwrap();
+        assert_eq!(
+            ensure_under_roots(parent, &roots).unwrap_err(),
+            OUTSIDE_ALLOWED
+        );
+        assert_eq!(
+            ensure_under_roots(&parent.join("other"), &roots).unwrap_err(),
+            OUTSIDE_ALLOWED
+        );
+        // The data root itself is a zone: a folder under it is accepted.
+        let inside = data.join("instances");
+        fs::create_dir_all(&inside).unwrap();
+        assert!(ensure_under_roots(&inside, &roots).is_ok());
+
+        let _ = fs::remove_dir_all(&data);
     }
 }

@@ -56,6 +56,7 @@ function sendLead(preview: TrashPreview): string {
       `${countLabel(preview.noRoom.length)} (${formatBytes(bytes)}) ${many ? "n'ont" : "n'a"} pas assez de place dans la corbeille Windows. ${many ? "Ils restent" : "Il reste"} dans la corbeille de ModLab : vide la corbeille Windows, puis réessaie.`,
     );
   }
+  if (preview.warnings.length > 0) parts.push(preview.warnings.join(" "));
   return parts.join(" ");
 }
 
@@ -85,6 +86,7 @@ function emptyNote(result: EmptyTrashResult): string {
   if (result.vanished.length > 0) {
     parts.push(`${countLabel(result.vanished.length)} ${result.vanished.length > 1 ? "avaient" : "avait"} déjà disparu avant l'envoi.`);
   }
+  if (result.warnings.length > 0) parts.push(result.warnings.join(" "));
   if (result.journalError) parts.push("Le journal n'a pas pu être écrit.");
   return parts.length > 0 ? parts.join(" ") : "Rien à envoyer.";
 }
@@ -108,6 +110,7 @@ function deleteNote(result: DeleteTrashResult): string {
     const why = result.kept[0]?.reason;
     parts.push(`${countLabel(result.kept.length)} ${result.kept.length > 1 ? "sont gardés" : "est gardé"} dans la corbeille de ModLab${why ? ` (${why})` : ""}.`);
   }
+  if (result.warnings.length > 0) parts.push(result.warnings.join(" "));
   if (result.journalError) parts.push("Le journal n'a pas pu être écrit.");
   return parts.length > 0 ? parts.join(" ") : "Rien n'a été supprimé.";
 }

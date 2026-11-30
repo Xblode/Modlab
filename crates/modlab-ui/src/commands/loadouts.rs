@@ -67,23 +67,22 @@ pub(crate) fn create_loadout(
         return Err("Le nom de l’instance ne peut pas dépasser 100 caractères.".into());
     }
     let core = state.core.lock().map_err(|e| e.to_string())?;
-    let loadout = loadout::create_instance(&core, &game_id, name).map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("déjà ce nom") {
-            "Une instance porte déjà ce nom pour ce jeu.".to_string()
-        } else {
-            msg
-        }
-    })?;
-    if let Some(adapter) = crate::adapter_by_id(&game_id) {
-        modlab_core::instance_root::ensure_instance_root(
-            &core,
-            &state.data_root,
-            loadout.instance_id,
-            adapter.instance_root_policy(),
-        )
-        .map_err(|e| e.to_string())?;
-    }
+    // One call: name check, folder, rows and journal, all or nothing.
+    let folder =
+        crate::adapter_by_id(&game_id).map(|adapter| modlab_core::instance_root::InstanceFolder {
+            data_root: &state.data_root,
+            policy: adapter.instance_root_policy(),
+        });
+    let (loadout, ()) =
+        modlab_core::instance_root::create_instance(&core, folder, &game_id, name, |_, _| Ok(()))
+            .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("déjà ce nom") {
+                "Une instance porte déjà ce nom pour ce jeu.".to_string()
+            } else {
+                msg
+            }
+        })?;
     Ok(LoadoutDto {
         id: loadout.id,
         game_id,
@@ -289,16 +288,11 @@ pub(crate) fn minecraft_import_instance(
     }
     let core = state.core.lock().map_err(|e| e.to_string())?;
     let root = minecraft_root(&core)?;
-    let (created, imported) = modlab_game_minecraft::instance::import_instance(&core, &root, name)?;
     // The import reads the launcher's mods/. The new instance still gets its
-    // own folder; jars already in the global .minecraft are not moved.
-    modlab_core::instance_root::ensure_instance_root(
-        &core,
-        &state.data_root,
-        created.instance_id,
-        MinecraftAdapter.instance_root_policy(),
-    )
-    .map_err(|e| e.to_string())?;
+    // own folder (created in the same all-or-nothing step); jars already in
+    // the global .minecraft are not moved.
+    let (created, imported) =
+        modlab_game_minecraft::instance::import_instance_in(&core, &state.data_root, &root, name)?;
     Ok(Mo2ImportResultDto {
         loadout: LoadoutDto {
             id: created.id,

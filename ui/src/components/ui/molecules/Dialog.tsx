@@ -15,6 +15,11 @@ type SharedProps = {
   /** Accessible name of the close icon. Defaults to Fermer. */
   closeTitle?: string;
   /**
+   * Show the close icon. Off for a dialog the person must answer (the
+   * first-launch data folder): there is nothing to go back to.
+   */
+  closable?: boolean;
+  /**
    * Backdrop press closes the dialog. Off for a flow that must not be
    * dismissed by a click outside (the FOMOD installer).
    */
@@ -42,6 +47,7 @@ export function Dialog(props: DialogProps) {
     eyebrow,
     onClose,
     closeTitle = "Fermer",
+    closable = true,
     dismissOnBackdrop = true,
     role,
     className,
@@ -60,7 +66,7 @@ export function Dialog(props: DialogProps) {
         ) : (
           <h2 id={titleId}>{title}</h2>
         )}
-        <IconButton name="x" title={closeTitle} onClick={onClose} />
+        {closable ? <IconButton name="x" title={closeTitle} onClick={onClose} /> : null}
       </div>
       {children}
       {actions != null ? <div className="modal-actions">{actions}</div> : null}

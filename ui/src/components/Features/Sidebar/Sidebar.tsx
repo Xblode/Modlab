@@ -83,6 +83,8 @@ type Props = {
   onRenameLoadoutById: (loadoutId: number, name: string) => void;
   onSetLoadoutChannelById: (loadoutId: number, channel: Channel) => void;
   onDeleteLoadout: (loadoutId: number) => void;
+  /** An instance folder was moved (Minecraft): reload and tell the person. */
+  onInstanceMoved: (message: string) => void;
   onRestoreLoadout: (loadoutId: number, name: string) => Promise<void>;
 
 
@@ -150,6 +152,7 @@ export function Sidebar({
   onRenameLoadoutById,
   onSetLoadoutChannelById,
   onDeleteLoadout,
+  onInstanceMoved,
   onRestoreLoadout,
   onOpenTransactions,
   settingsMenu,
@@ -291,6 +294,7 @@ export function Sidebar({
               onAct("settings");
             }}
             runningLoadoutId={runningLoadoutId}
+            onInstanceMoved={onInstanceMoved}
           />
         ) : act === "history" ? (
           <>

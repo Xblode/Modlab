@@ -922,3 +922,156 @@ fn once_the_bin_has_room_again_the_item_goes_to_the_bin_not_to_deletion() {
     assert_eq!(report.sent.len(), 1);
     assert!(fake.in_bin("big.zip"));
 }
+
+// ---------------------------------------------------------------------------
+// One trash per disk
+// ---------------------------------------------------------------------------
+
+/// Put `name` in the trash of another disk (simulated) and return its path.
+fn on_another_disk(env: &Env, disk: &Path, name: &str, bytes: usize) -> PathBuf {
+    let source = disk.join("instance").join(name);
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, vec![b'z'; bytes]).unwrap();
+    let _other = files::simulated_volume::begin(disk.join(files::VOLUME_TRASH_NAME));
+    files::move_to_trash(env.root(), &source).unwrap()
+}
+
+#[test]
+fn the_trash_of_another_disk_is_listed_emptied_and_guarded_like_the_main_one() {
+    let env = env();
+    let disk = tempfile::tempdir().unwrap();
+    env.file("main.zip", 10);
+    let far = on_another_disk(&env, disk.path(), "far.jar", 20);
+    assert!(far.starts_with(disk.path().join(files::VOLUME_TRASH_NAME)));
+
+    let names = env.names_in_trash();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(
+        summary(env.root()).unwrap(),
+        TrashSummary {
+            items: 2,
+            bytes: 30
+        }
+    );
+    assert!(ensure_inside_trash(env.root(), &far).is_ok());
+    // A file of that disk that is not in its trash is still refused.
+    let stray = disk.path().join("instance").join("keep.jar");
+    fs::write(&stray, b"x").unwrap();
+    assert!(ensure_inside_trash(env.root(), &stray).is_err());
+
+    let fake = Fake::new(env.root());
+    let report = empty(&env.core, env.root(), &fake).unwrap();
+    assert_eq!(report.sent.len(), 2);
+    assert!(!far.exists() && stray.exists());
+    assert!(env.names_in_trash().is_empty());
+}
+
+#[test]
+fn permanent_deletion_applies_to_the_trash_of_another_disk_too() {
+    let env = env();
+    let disk = tempfile::tempdir().unwrap();
+    let far = on_another_disk(&env, disk.path(), "far.7z", 20);
+    let kept = on_another_disk(&env, disk.path(), "room.7z", 5);
+    let far_name = name_of(&far);
+    let kept_name = name_of(&kept);
+    let fake = Fake::new(env.root()).too_big(&far_name, "plus grand que la corbeille");
+
+    // Too big for the bin: deleted on request. Refused for room only: kept.
+    let fake = fake.with_room(0);
+    let report = delete_unrecyclable(
+        &env.core,
+        env.root(),
+        &fake,
+        &names(&[far_name.as_str(), kept_name.as_str()]),
+    )
+    .unwrap();
+
+    assert_eq!(report.deleted.len(), 1);
+    assert!(
+        !far.exists(),
+        "deleted on request, from its own disk's trash"
+    );
+    assert_eq!(report.kept.len(), 1);
+    assert!(kept.exists(), "no room is not a reason to delete");
+}
+
+#[test]
+fn two_items_with_the_same_name_in_two_trashes_stay_distinct() {
+    let env = env();
+    let disk = tempfile::tempdir().unwrap();
+    env.file("same.jar", 1);
+    let far = disk.path().join(files::VOLUME_TRASH_NAME);
+    fs::create_dir_all(&far).unwrap();
+    {
+        let _other = files::simulated_volume::begin(far.clone());
+        let source = disk.path().join("x.jar");
+        fs::write(&source, b"x").unwrap();
+        files::move_to_trash(env.root(), &source).unwrap();
+    }
+    // The same name as the main trash's item, on purpose.
+    fs::write(far.join("same.jar"), b"y").unwrap();
+    let names = env.names_in_trash();
+    let unique: HashSet<_> = names.iter().collect();
+    assert_eq!(names.len(), unique.len(), "{names:?}");
+    assert!(names.iter().any(|name| name == "same.jar"));
+    assert!(names.iter().any(|name| name.starts_with("same.jar (")));
+}
+
+// ---------------------------------------------------------------------------
+// A trash of another disk that cannot be read
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_unreadable_registered_trash_is_skipped_with_a_warning_not_a_failure() {
+    let env = env();
+    env.file("kept.zip", 10);
+    let disk = tempfile::tempdir().unwrap();
+    let other = disk.path().join(files::VOLUME_TRASH_NAME);
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("far.jar"), b"jar").unwrap();
+    fs::write(
+        env.root().join("trash-volumes.json"),
+        serde_json::to_string(&[other.display().to_string()]).unwrap(),
+    )
+    .unwrap();
+
+    // The other disk's trash answers « accès refusé »: the main one is still listed.
+    let denied = |dir: &Path, items: &mut Vec<TrashItem>| {
+        if dir == other {
+            Err(CoreError::Io(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )))
+        } else {
+            list_one(dir, items)
+        }
+    };
+    let (items, warnings) = list_from(env.root(), denied).unwrap();
+    assert_eq!(
+        items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+        ["kept.zip"]
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("n'a pas pu être lue"), "{warnings:?}");
+    assert!(
+        warnings[0].contains(files::VOLUME_TRASH_NAME),
+        "{warnings:?}"
+    );
+
+    // When the data folder's own trash cannot be read, that stays an error.
+    let main_denied = |_: &Path, _: &mut Vec<TrashItem>| {
+        Err(CoreError::Io(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )))
+    };
+    assert!(list_from(env.root(), main_denied).is_err());
+
+    // The real lister reads both and has nothing to warn about.
+    let (all, warnings) = list_with_warnings(env.root()).unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(warnings.is_empty());
+
+    // Emptying carries the warnings of its listing.
+    let fake = Fake::new(env.root());
+    let report = empty(&env.core, env.root(), &fake).unwrap();
+    assert!(report.warnings.is_empty());
+}

@@ -111,7 +111,7 @@ fn instance_name_taken(
     Ok(false)
 }
 
-fn loadout_from(id: i64, name: &str, instance_id: i64, instance_name: &str) -> Loadout {
+pub(crate) fn loadout_from(id: i64, name: &str, instance_id: i64, instance_name: &str) -> Loadout {
     Loadout {
         id,
         name: name.to_string(),
@@ -120,51 +120,34 @@ fn loadout_from(id: i64, name: &str, instance_id: i64, instance_name: &str) -> L
     }
 }
 
-/// Create an independent instance named `name`, with its base branch
-/// [`BASE_BRANCH_NAME`].
-///
-/// CLI, MO2 import, Minecraft import and tests call this. Each call is its
-/// own instance, so two calls for the same game never share branches or
-/// snapshot history. The UI's "Créer une instance" uses `create_instance`,
-/// which also validates the name and refuses a duplicate.
-pub fn create(core: &Core, game_id: &str, name: &str) -> Result<Loadout> {
-    let instance_id = core.insert_instance(game_id, name)?;
-    let id = core.insert_loadout(game_id, BASE_BRANCH_NAME, instance_id)?;
-
-    let mut tx = Transaction::new(core, "loadout.create");
-    tx.step(format!(
-        "created empty loadout '{BASE_BRANCH_NAME}' (id {id}) of instance '{name}' for game '{game_id}'"
-    ));
-    tx.commit()?;
-
-    Ok(loadout_from(id, BASE_BRANCH_NAME, instance_id, name))
-}
-
-/// Create an independent instance named `name`, with an empty base branch
-/// called [`BASE_BRANCH_NAME`]. Does not attach that branch to any
-/// instance that already exists.
-pub fn create_instance(core: &Core, game_id: &str, name: &str) -> Result<Loadout> {
-    let instance_name = validate_name(name)?;
-    if instance_name_taken(core, game_id, &instance_name, None)? {
+/// Validate an instance name and refuse one another live instance of the same
+/// game already uses. Returns the trimmed name.
+pub(crate) fn validate_instance_name(core: &Core, game_id: &str, name: &str) -> Result<String> {
+    let name = validate_name(name)?;
+    if instance_name_taken(core, game_id, &name, None)? {
         return Err(CoreError::Message(
             "une instance porte déjà ce nom pour ce jeu".to_string(),
         ));
     }
-    let instance_id = core.insert_instance(game_id, &instance_name)?;
-    let id = core.insert_loadout(game_id, BASE_BRANCH_NAME, instance_id)?;
+    Ok(name)
+}
 
-    let mut tx = Transaction::new(core, "loadout.create");
-    tx.step(format!(
-        "created instance '{instance_name}' with branch '{BASE_BRANCH_NAME}' (id {id}) for game '{game_id}'"
-    ));
-    tx.commit()?;
+/// Create an independent instance named `name`, with an empty base branch
+/// [`BASE_BRANCH_NAME`], without a folder of its own. All or nothing, and a
+/// name already taken (or empty, or too long) is refused.
+///
+/// Each call is its own instance: two instances of one game never share
+/// branches or snapshot history. A game with a per-instance folder goes
+/// through `instance_root::create_instance`, which also creates the folder.
+pub fn create_instance(core: &Core, game_id: &str, name: &str) -> Result<Loadout> {
+    crate::instance_root::create_instance(core, None, game_id, name, |_, _| Ok(()))
+        .map(|(created, ())| created)
+}
 
-    Ok(loadout_from(
-        id,
-        BASE_BRANCH_NAME,
-        instance_id,
-        &instance_name,
-    ))
+/// Same as [`create_instance`]; the CLI, the importers and tests use this
+/// name.
+pub fn create(core: &Core, game_id: &str, name: &str) -> Result<Loadout> {
+    create_instance(core, game_id, name)
 }
 
 /// Create a branch of the instance that owns `from_loadout_id`.
@@ -433,7 +416,27 @@ pub fn delete(core: &Core, loadout_id: i64) -> Result<()> {
 }
 
 /// Undo `delete`.
+///
+/// Refused when a live instance of the same game already has this name: two
+/// live instances never share a name.
 pub fn restore(core: &Core, loadout_id: i64) -> Result<()> {
+    if let Some(trashed) = core
+        .select_deleted_loadouts()?
+        .into_iter()
+        .find(|record| record.id == loadout_id)
+    {
+        if instance_name_taken(
+            core,
+            &trashed.game_id,
+            &trashed.instance_name,
+            Some(trashed.instance_id),
+        )? {
+            return Err(CoreError::Message(format!(
+                "Une instance s'appelle déjà « {} ». Renomme-la avant de restaurer celle-ci.",
+                trashed.instance_name
+            )));
+        }
+    }
     core.restore_loadout(loadout_id)?;
     let mut tx = Transaction::new(core, "loadout.restore");
     tx.step(format!("loadout {loadout_id} restauré"));
@@ -1034,7 +1037,12 @@ mod tests {
 
     /// Five mods A..E at positions 0..4; returns the loadout id and mod ids.
     fn five_mods(core: &Core) -> (i64, Vec<i64>) {
-        let lo = create(core, "skyrimse", "Order").unwrap();
+        let lo = create(
+            core,
+            "skyrimse",
+            &format!("Order {}", list(core).unwrap().len()),
+        )
+        .unwrap();
         let entries: Vec<ImportEntry> = ["A", "B", "C", "D", "E"]
             .iter()
             .map(|n| ImportEntry {
@@ -1406,5 +1414,79 @@ mod tests {
         assert_eq!(row.instance_name, "Après");
         assert_eq!(row.name, "main");
         assert!(rename_instance_of_loadout(&core, created.id, "   ").is_err());
+    }
+
+    #[test]
+    fn delete_is_a_soft_delete_that_touches_no_file_current_behavior() {
+        // D1 will change this: deleting an instance only flags rows today.
+        let core = Core::open_in_memory().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let mod_dir = files.path().join("SkyUI");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(mod_dir.join("SkyUI.esp"), b"x").unwrap();
+        let created = create(&core, "skyrimse", "Main").unwrap();
+        import_mods(
+            &core,
+            created.id,
+            &[ImportEntry {
+                name: "SkyUI".into(),
+                source_path: mod_dir.clone(),
+                enabled: true,
+                version: None,
+            }],
+        )
+        .unwrap();
+
+        delete(&core, created.id).unwrap();
+
+        assert!(list(&core).unwrap().is_empty());
+        let trash = list_trash(&core).unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].id, created.id);
+        assert_eq!(core.loadout_entry_count(created.id).unwrap(), 1);
+        assert!(mod_dir.join("SkyUI.esp").is_file(), "no file is touched");
+
+        restore(&core, created.id).unwrap();
+        assert_eq!(list(&core).unwrap().len(), 1);
+        assert!(list_trash(&core).unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_refuses_when_a_live_instance_already_has_the_name() {
+        let core = Core::open_in_memory().unwrap();
+        let first = create_instance(&core, "minecraft", "Pack").unwrap();
+        delete(&core, first.id).unwrap();
+        let second = create_instance(&core, "minecraft", "Pack").unwrap();
+
+        let err = restore(&core, first.id).unwrap_err().to_string();
+
+        assert_eq!(
+            err,
+            "Une instance s'appelle déjà « Pack ». Renomme-la avant de restaurer celle-ci."
+        );
+        let live = list(&core).unwrap();
+        assert_eq!(live.len(), 1, "nothing came back");
+        assert_eq!(live[0].instance_id, second.instance_id);
+        assert_eq!(list_trash(&core).unwrap().len(), 1);
+
+        // Renamed, the same instance can come back; another game never clashes.
+        rename_instance_of_loadout(&core, second.id, "Pack 2").unwrap();
+        restore(&core, first.id).unwrap();
+        assert_eq!(list(&core).unwrap().len(), 2);
+        let other_game = create_instance(&core, "skyrimse", "Solo").unwrap();
+        delete(&core, other_game.id).unwrap();
+        create_instance(&core, "minecraft", "Solo").unwrap();
+        restore(&core, other_game.id).unwrap();
+    }
+
+    #[test]
+    fn plain_create_refuses_a_name_already_taken() {
+        let core = Core::open_in_memory().unwrap();
+        create(&core, "skyrimse", "Main").unwrap();
+
+        assert!(create(&core, "skyrimse", "main").is_err());
+        assert!(create_instance(&core, "skyrimse", "Main").is_err());
+        assert_eq!(list(&core).unwrap().len(), 1);
+        assert!(create(&core, "minecraft", "Main").is_ok());
     }
 }

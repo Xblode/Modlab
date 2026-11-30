@@ -284,14 +284,24 @@ fn adjustments_for(path: &Path) -> InstallAdjustments {
 ///   when it sits under `instances/` or is a mod jar. A pack or any other
 ///   file outside `instances/` is never listed.
 /// - The record itself, last.
-pub fn retract(data_root: &Path, mod_id: i64, source: &Path) -> Option<Vec<PathBuf>> {
+///
+/// `instance_root` is the folder the instance really uses. When it is known,
+/// the record is trusted only for files directly in `mods/`, `resourcepacks/`
+/// or `shaderpacks/` of THAT folder; when it is not (`None`), the shape of the
+/// folder is the only check ([`is_instance_file_path`]).
+pub fn retract(
+    data_root: &Path,
+    mod_id: i64,
+    source: &Path,
+    instance_root: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
     fn add(paths: &mut Vec<PathBuf>, path: PathBuf) {
         if !paths.contains(&path) {
             paths.push(path);
         }
     }
     let mut paths: Vec<PathBuf> = Vec::new();
-    for recorded in read_record(data_root, mod_id) {
+    for recorded in read_record(data_root, mod_id, instance_root) {
         if let Some(found) = instance::existing_file(&recorded) {
             if !is_symlink(&found) {
                 add(&mut paths, found);
@@ -324,7 +334,7 @@ pub fn retract(data_root: &Path, mod_id: i64, source: &Path) -> Option<Vec<PathB
 /// names), for Activer/Désactiver to switch each of them. Same safety filter
 /// as [`retract`]: nothing outside `mods/`, `resourcepacks/`, `shaderpacks/`.
 pub(crate) fn recorded_files(data_root: &Path, mod_id: i64) -> Vec<PathBuf> {
-    read_record(data_root, mod_id)
+    read_record(data_root, mod_id, None)
 }
 
 fn record_path(data_root: &Path, mod_id: i64) -> PathBuf {
@@ -361,11 +371,12 @@ fn write_record(
 /// The paths of the record that can be a placed file. A line that climbs
 /// (`..`), is relative, is a link, sits under `downloads/` (the managed
 /// archives), is not directly in `mods/`, `resourcepacks/` or `shaderpacks/`,
-/// or whose folder is not an instance folder (the layout ModLab creates: every
-/// folder of [`INSTANCE_LAYOUT`] is there) is ignored: a damaged or forged
+/// or whose folder is not an instance folder is ignored: a damaged or forged
 /// record cannot send anything else to the trash. The instance may sit
-/// anywhere (its own chosen folder), so the check is on the folder's shape.
-fn read_record(data_root: &Path, mod_id: i64) -> Vec<PathBuf> {
+/// anywhere (its own chosen folder). With `instance_root` the folder must be
+/// that root's own; without it, it must have the shape of an instance folder
+/// (the layout ModLab creates: every folder of [`INSTANCE_LAYOUT`] is there).
+fn read_record(data_root: &Path, mod_id: i64, instance_root: Option<&Path>) -> Vec<PathBuf> {
     let Ok(text) = fs::read_to_string(record_path(data_root, mod_id)) else {
         return Vec::new();
     };
@@ -374,7 +385,7 @@ fn read_record(data_root: &Path, mod_id: i64) -> Vec<PathBuf> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(PathBuf::from)
-        .filter(|path| is_instance_file_path(&downloads, path))
+        .filter(|path| is_instance_file_path(&downloads, path, instance_root))
         .collect()
 }
 
@@ -390,7 +401,7 @@ fn has_dot_segment(path: &Path) -> bool {
 /// The folders ModLab creates in every Minecraft instance folder.
 const INSTANCE_LAYOUT: &[&str] = &["mods", "config", "resourcepacks", "shaderpacks", "saves"];
 
-fn is_instance_file_path(downloads: &Path, path: &Path) -> bool {
+fn is_instance_file_path(downloads: &Path, path: &Path, instance_root: Option<&Path>) -> bool {
     if !path.is_absolute() || has_dot_segment(path) || path.starts_with(downloads) {
         return false;
     }
@@ -411,7 +422,14 @@ fn is_instance_file_path(downloads: &Path, path: &Path) -> bool {
     let Some(root) = folder.parent() else {
         return false;
     };
-    if !in_layout || !INSTANCE_LAYOUT.iter().all(|dir| root.join(dir).is_dir()) {
+    let in_instance = match instance_root {
+        Some(expected) => matches!(
+            (fs::canonicalize(root), fs::canonicalize(expected)),
+            (Ok(root), Ok(expected)) if root == expected
+        ),
+        None => INSTANCE_LAYOUT.iter().all(|dir| root.join(dir).is_dir()),
+    };
+    if !in_layout || !in_instance {
         return false;
     }
     // A linked folder must not lead into the downloads folder either.
@@ -768,7 +786,7 @@ mod tests {
         assert_eq!(row[0].source_path, primary);
 
         let retracted = adapter
-            .retract_files(data.path(), mod_id, &row[0].source_path)
+            .retract_files(data.path(), mod_id, &row[0].source_path, None)
             .expect("the placed jar is listed");
         assert!(retracted.iter().any(|path| path == &primary));
         assert!(!placed.is_empty());
@@ -1234,11 +1252,14 @@ mod tests {
         fs::rename(&jar, &disabled).unwrap();
 
         // The row's source_path follows the rename (see `set_mod_enabled`).
-        let listed = retract(data.path(), 7, &disabled).expect("the jar and the record");
+        let listed = retract(data.path(), 7, &disabled, None).expect("the jar and the record");
 
         assert_eq!(listed, vec![disabled.clone(), record.clone()]);
         // The same answer when the row still says `x.jar` (a stale source).
-        assert_eq!(retract(data.path(), 7, &jar), Some(vec![disabled, record]));
+        assert_eq!(
+            retract(data.path(), 7, &jar, None),
+            Some(vec![disabled, record])
+        );
     }
 
     /// C2a: every file of a multi-jar install is found under either name, and
@@ -1260,7 +1281,7 @@ mod tests {
         )
         .unwrap();
 
-        let listed = retract(data.path(), 8, &a).unwrap();
+        let listed = retract(data.path(), 8, &a, None).unwrap();
 
         assert_eq!(listed, vec![a, mods.join("b.jar.disabled"), record]);
     }
@@ -1283,7 +1304,7 @@ mod tests {
         fs::create_dir_all(record.parent().unwrap()).unwrap();
         fs::write(&record, b"").unwrap();
 
-        let listed = retract(data.path(), 3, &pack).expect("the pack and the record");
+        let listed = retract(data.path(), 3, &pack, None).expect("the pack and the record");
 
         assert_eq!(listed, vec![pack, record]);
     }
@@ -1304,19 +1325,22 @@ mod tests {
         fs::write(&pack, b"zip").unwrap();
         assert!(!record_path(data.path(), 4).exists());
 
-        assert_eq!(retract(data.path(), 4, &pack), Some(vec![pack.clone()]));
+        assert_eq!(
+            retract(data.path(), 4, &pack, None),
+            Some(vec![pack.clone()])
+        );
 
         let downloads = data.path().join("downloads");
         fs::create_dir_all(&downloads).unwrap();
         let archive = downloads.join("complementary.zip");
         fs::write(&archive, b"zip").unwrap();
         assert_eq!(
-            retract(data.path(), 4, &archive),
+            retract(data.path(), 4, &archive, None),
             None,
             "a source outside instances/ is never listed"
         );
         assert_eq!(
-            retract(data.path(), 4, &packs.join("gone.zip")),
+            retract(data.path(), 4, &packs.join("gone.zip"), None),
             None,
             "nor a source that is not a file"
         );
@@ -1332,7 +1356,7 @@ mod tests {
         let jar = downloads.join("sodium.jar");
         fs::write(&jar, b"jar").unwrap();
 
-        assert_eq!(retract(data.path(), 6, &jar), None);
+        assert_eq!(retract(data.path(), 6, &jar, None), None);
     }
 
     /// C2a: a jar registered in place (an imported instance, outside
@@ -1347,11 +1371,14 @@ mod tests {
         let note = foreign.path().join("notes.txt");
         fs::write(&note, b"x").unwrap();
 
-        assert_eq!(retract(data.path(), 5, &jar), Some(vec![jar.clone()]));
+        assert_eq!(retract(data.path(), 5, &jar, None), Some(vec![jar.clone()]));
         let disabled = foreign.path().join("lithium.jar.disabled");
         fs::rename(&jar, &disabled).unwrap();
-        assert_eq!(retract(data.path(), 5, &disabled), Some(vec![disabled]));
-        assert_eq!(retract(data.path(), 5, &note), None);
+        assert_eq!(
+            retract(data.path(), 5, &disabled, None),
+            Some(vec![disabled])
+        );
+        assert_eq!(retract(data.path(), 5, &note, None), None);
     }
 
     // ---- Characterization for lot C3 (Minecraft files in the instance).
@@ -1363,6 +1390,7 @@ mod tests {
         data: tempfile::TempDir,
         core: Core,
         loadout_id: i64,
+        instance_id: i64,
         root: PathBuf,
     }
 
@@ -1383,6 +1411,7 @@ mod tests {
             data,
             core,
             loadout_id: created.id,
+            instance_id: created.instance_id,
             root,
         }
     }
@@ -1691,7 +1720,7 @@ mod tests {
         fs::create_dir_all(fx.record(2).parent().unwrap()).unwrap();
         fs::write(fx.record(2), body).unwrap();
 
-        let listed = retract(fx.data.path(), 2, Path::new("none.jar")).unwrap();
+        let listed = retract(fx.data.path(), 2, Path::new("none.jar"), None).unwrap();
 
         assert_eq!(listed, vec![good, fx.record(2)]);
         assert_eq!(fs::read(&archive).unwrap(), b"archive");
@@ -1798,9 +1827,9 @@ mod tests {
         let jars_id = archived(&fx.core, fx.loadout_id, &zip_path);
         let (jar_a, _) = files_of(fx.place(jars_id, &zip_path).unwrap());
 
-        let listed = retract(fx.data.path(), pack_id, Path::new("none.zip")).unwrap();
+        let listed = retract(fx.data.path(), pack_id, Path::new("none.zip"), None).unwrap();
         assert_eq!(listed, vec![pack_file, fx.record(pack_id)]);
-        let listed = retract(fx.data.path(), jars_id, &jar_a).unwrap();
+        let listed = retract(fx.data.path(), jars_id, &jar_a, None).unwrap();
         assert_eq!(
             listed,
             vec![
@@ -2086,5 +2115,160 @@ mod tests {
     fn a_legacy_forge_jar_is_sorted_as_a_mod_by_its_mcmod_info_current_behavior() {
         let legacy = names(&["mcmod.info", "pack.mcmeta", "assets/mod/lang/en_US.lang"]);
         assert_eq!(download_page(&legacy), Some(GameSection::Mods));
+    }
+
+    fn move_ops(
+        from: &Path,
+        to: &Path,
+        other_disk: bool,
+    ) -> modlab_core::relocate::TransferOps<'static> {
+        let (from, to) = (from.to_path_buf(), to.to_path_buf());
+        let mut ops = modlab_core::relocate::TransferOps::system();
+        ops.same_volume = Box::new(move |_, _| !other_disk);
+        ops.rename = Box::new(move |a, b| {
+            if other_disk && a == from && b == to {
+                Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+            } else {
+                fs::rename(a, b)
+            }
+        });
+        ops
+    }
+
+    fn move_instance_to(fx: &Fixture, dest: &Path, other_disk: bool) {
+        let registry =
+            modlab_core::adapter_registry::AdapterRegistry::new(vec![&crate::MinecraftAdapter]);
+        let ops = move_ops(&fx.root, dest, other_disk);
+        // The base was repaired at start-up (a move refuses one that was not).
+        fx.core
+            .log_event(modlab_core::path_repair::MARKER, "{}")
+            .unwrap();
+        modlab_core::instance_move::move_instance(
+            &fx.core,
+            &registry,
+            fx.data.path(),
+            fx.instance_id,
+            &dest.to_string_lossy(),
+            &ops,
+            None,
+        )
+        .unwrap();
+    }
+
+    /// D4: `placed/mod-N.txt` stores absolute paths. When the instance folder
+    /// is moved to another disk (copied, the old one kept), the move rewrites
+    /// the record, so `retract` lists the files of the NEW folder and never
+    /// those of the old one.
+    #[test]
+    fn retract_follows_the_new_folder_after_a_move_to_another_disk() {
+        let fx = fixture();
+        let jar = fx.download("sodium.jar");
+        fs::write(&jar, b"original").unwrap();
+        let mod_id = archived(&fx.core, fx.loadout_id, &jar);
+        let (old_jar, _) = files_of(fx.place(mod_id, &jar).unwrap());
+        let old_root = fx.root.clone();
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let new_root = elsewhere.path().join("copy");
+        move_instance_to(&fx, &new_root, true);
+        let new_jar = new_root.join("mods").join("sodium.jar");
+        assert!(new_jar.is_file(), "the copy holds the jar too");
+
+        let listed = retract(
+            fx.data.path(),
+            mod_id,
+            Path::new("none.jar"),
+            Some(&new_root),
+        );
+
+        assert_eq!(listed, Some(vec![new_jar.clone(), fx.record(mod_id)]));
+        assert!(
+            !listed
+                .unwrap()
+                .iter()
+                .any(|path| path.starts_with(&old_root)),
+            "nothing of the old folder is listed"
+        );
+        assert!(
+            old_jar.is_file() && new_jar.is_file(),
+            "the old folder is kept"
+        );
+        assert!(
+            !same_file(&jar, &new_jar),
+            "the copied jar is a file of its own"
+        );
+    }
+
+    /// D4: a jar placed on the same volume is a hard link to the download.
+    /// Moving the instance on one disk is a rename: the two names still share
+    /// one file, and the record, rewritten by the move, finds the jar.
+    #[test]
+    fn a_placed_jar_stays_linked_and_found_after_the_instance_folder_is_moved() {
+        let fx = fixture();
+        let jar = fx.download("sodium.jar");
+        fs::write(&jar, b"original").unwrap();
+        let mod_id = archived(&fx.core, fx.loadout_id, &jar);
+        let (primary, _) = files_of(fx.place(mod_id, &jar).unwrap());
+        assert!(same_file(&jar, &primary), "linked before the move");
+
+        let renamed = fx.root.with_file_name("renamed-instance");
+        move_instance_to(&fx, &renamed, false);
+        let moved_jar = renamed.join("mods").join("sodium.jar");
+
+        assert!(!fx.root.exists(), "a rename keeps nothing behind");
+        assert!(moved_jar.is_file());
+        assert!(same_file(&jar, &moved_jar), "still one file, two names");
+        assert_eq!(fs::read(&moved_jar).unwrap(), b"original");
+        // The record names the new folder: the jar is found through it, not
+        // through a fallback.
+        assert_eq!(
+            retract(
+                fx.data.path(),
+                mod_id,
+                Path::new("none.jar"),
+                Some(&renamed)
+            ),
+            Some(vec![moved_jar.clone(), fx.record(mod_id)])
+        );
+    }
+
+    /// With the real instance folder known, the record is checked against it,
+    /// not against the shape of the folder: a file of another instance folder
+    /// (even one that looks just like an instance) is not listed, and a file
+    /// of the right folder is, whatever that folder looks like.
+    #[test]
+    fn retract_validates_the_record_against_the_real_instance_root() {
+        let fx = fixture();
+        let jar = fx.download("sodium.jar");
+        fs::write(&jar, b"original").unwrap();
+        let mod_id = archived(&fx.core, fx.loadout_id, &jar);
+        let (placed, _) = files_of(fx.place(mod_id, &jar).unwrap());
+
+        // The right folder: listed, with the record.
+        let listed = retract(
+            fx.data.path(),
+            mod_id,
+            Path::new("none.jar"),
+            Some(&fx.root),
+        );
+        assert_eq!(listed, Some(vec![placed.clone(), fx.record(mod_id)]));
+
+        // Another folder with the same shape: the record is not trusted.
+        let other = tempfile::tempdir().unwrap();
+        for dir in INSTANCE_LAYOUT {
+            fs::create_dir_all(other.path().join(dir)).unwrap();
+        }
+        let listed = retract(
+            fx.data.path(),
+            mod_id,
+            Path::new("none.jar"),
+            Some(other.path()),
+        );
+        assert_eq!(listed, Some(vec![fx.record(mod_id)]), "only the record");
+        assert!(placed.is_file(), "nothing was touched");
+
+        // The same record without the folder falls back on the shape.
+        let listed = retract(fx.data.path(), mod_id, Path::new("none.jar"), None);
+        assert_eq!(listed, Some(vec![placed, fx.record(mod_id)]));
     }
 }

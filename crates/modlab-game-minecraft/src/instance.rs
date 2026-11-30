@@ -35,7 +35,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use modlab_core::game_adapter::GameAdapter;
-use modlab_core::{loadout, Core};
+use modlab_core::{instance_root, loadout, Core};
 
 /// Which loader a jar declares itself for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,8 +294,38 @@ pub fn config_dir(instance_root: &Path) -> PathBuf {
 /// `<instance_root>/mods`, map, create, fill. The counterpart of
 /// `mo2::import_into`, and like it, **reads only** — not a single jar is
 /// moved, renamed or copied.
+///
+/// All or nothing: the instance and its mods are written in one transaction,
+/// so a failure leaves no empty instance and no orphan rows. A name already
+/// taken is refused. This variant creates no folder for the new instance (a
+/// later `instance_root::backfill` does); the app uses [`import_instance_in`].
 pub fn import_instance(
     core: &Core,
+    instance_root: &Path,
+    loadout_name: &str,
+) -> Result<(loadout::Loadout, usize), String> {
+    import_with(core, None, instance_root, loadout_name)
+}
+
+/// [`import_instance`] that also creates the new instance's own folder under
+/// `data_root`, in the same all-or-nothing step: when anything fails the
+/// folder goes to the internal trash and nothing stays in the database.
+pub fn import_instance_in(
+    core: &Core,
+    data_root: &Path,
+    instance_root: &Path,
+    loadout_name: &str,
+) -> Result<(loadout::Loadout, usize), String> {
+    let folder = instance_root::InstanceFolder {
+        data_root,
+        policy: crate::MinecraftAdapter.instance_root_policy(),
+    };
+    import_with(core, Some(folder), instance_root, loadout_name)
+}
+
+fn import_with(
+    core: &Core,
+    folder: Option<instance_root::InstanceFolder<'_>>,
     instance_root: &Path,
     loadout_name: &str,
 ) -> Result<(loadout::Loadout, usize), String> {
@@ -313,10 +343,14 @@ pub fn import_instance(
         ));
     }
     let entries = scanned.to_import_entries();
-    let created = loadout::create(core, crate::MinecraftAdapter.id(), loadout_name)
-        .map_err(|e| e.to_string())?;
-    let imported = loadout::import_mods(core, created.id, &entries).map_err(|e| e.to_string())?;
-    Ok((created, imported))
+    instance_root::create_instance(
+        core,
+        folder,
+        crate::MinecraftAdapter.id(),
+        loadout_name,
+        |core, created| loadout::import_mods(core, created.id, &entries),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// How a file reaches the instance folder.
@@ -1625,5 +1659,67 @@ mod tests {
         let (loader, _, _) = read_jar(&jar).unwrap().unwrap();
 
         assert_eq!(loader, ModLoader::Fabric);
+    }
+
+    #[test]
+    fn importing_twice_under_one_name_is_refused_and_leaves_one_instance() {
+        let core = Core::open_in_memory().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("mods")).unwrap();
+        assert!(import_instance(&core, root.path(), "Pack").is_err());
+        assert!(loadout::list(&core).unwrap().is_empty());
+
+        fabric_jar(
+            &root.path().join("mods"),
+            "sodium.jar",
+            "sodium",
+            "Sodium",
+            "1",
+        );
+        let (first, n1) = import_instance(&core, root.path(), "Pack").unwrap();
+        let events = core.event_count().unwrap();
+        let second = import_instance(&core, root.path(), "pack");
+
+        assert_eq!(n1, 1);
+        assert!(second.unwrap_err().contains("déjà ce nom"));
+        let live = loadout::list(&core).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].instance_id, first.instance_id);
+        assert_eq!(loadout::entries(&core, first.id).unwrap().len(), 1);
+        assert_eq!(core.event_count().unwrap(), events, "nothing journaled");
+        assert!(root.path().join("mods").join("sodium.jar").is_file());
+    }
+
+    #[test]
+    fn import_in_creates_the_folder_and_a_failed_folder_leaves_nothing() {
+        let core = Core::open_in_memory().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("mods")).unwrap();
+        fabric_jar(
+            &root.path().join("mods"),
+            "sodium.jar",
+            "sodium",
+            "Sodium",
+            "1",
+        );
+        let scratch = tempfile::tempdir().unwrap();
+
+        // The data root is a file: the folder cannot be made, nothing is kept.
+        let blocked = scratch.path().join("blocked");
+        fs::write(&blocked, b"x").unwrap();
+        assert!(import_instance_in(&core, &blocked, root.path(), "Pack").is_err());
+        assert!(loadout::list(&core).unwrap().is_empty());
+        assert_eq!(core.event_count().unwrap(), 0);
+
+        let (created, n) = import_instance_in(&core, scratch.path(), root.path(), "Pack").unwrap();
+        assert_eq!(n, 1);
+        let own = instance_root::stored_instance_root(&core, created.instance_id)
+            .unwrap()
+            .unwrap();
+        assert!(own.join("mods").is_dir());
+        assert!(
+            root.path().join("mods").join("sodium.jar").is_file(),
+            "the source jars are not touched"
+        );
     }
 }

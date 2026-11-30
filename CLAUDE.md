@@ -21,7 +21,7 @@ Gestionnaire d'environnements de jeu personnel, Skyrim d'abord et multi-jeux : u
 
 - **Core** : Rust. Il possède tout l'état (cible : SQLite via un seul processus écrivain, non garanti aujourd'hui, voir `.bframe/ARCHITECTURE.md` §7 ; « un moteur, plusieurs clients » : l'UI, la CLI et le MCP sont tous des clients du même Core et n'inventent jamais leur propre état).
 - **UI** : React + TypeScript + Vite, dans une coque **Tauri** (WebView2 sous Windows).
-- **Racine des données** : résolue par `data_root.rs` (`F:\ModLab` en usage réel) : les vraies données de mods (archives, mods déployés, base SQLite). Ce dépôt ne contient que le code source et les docs ; ne jamais mélanger les deux.
+- **Racine des données** : un chemin complet, choisi par l'humain au premier lancement (petite fenêtre « Où ranger les données de ModLab ? ») et retenu dans `%LOCALAPPDATA%\ModLab\settings.json`. La variable `MODLAB_DATA_ROOT` reste prioritaire pour le développement et les tests ; la CLI exige `--data-root` (ou cette variable). Rien n'est codé en dur ni deviné (voir `data_root.rs`). Elle contient les vraies données de mods (archives, mods déployés, base SQLite). Ce dépôt ne contient que le code source et les docs ; ne jamais mélanger les deux.
 - **Risque connu** : il n'existe pas encore d'équivalent Rust mûr de Mutagen pour lire et écrire les enregistrements typés des plugins Bethesda. Le plan v1 est d'orchestrer le vrai xEdit (comme MO2 aujourd'hui) : voir `.bframe/ARCHITECTURE.md` §8 (risques) avant de toucher à l'analyse des plugins ou des enregistrements.
 
 ## Conventions

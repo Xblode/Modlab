@@ -50,6 +50,7 @@ impl GameAdapter for Placer {
         _data_root: &Path,
         _mod_id: i64,
         source: &Path,
+        _instance_root: Option<&Path>,
     ) -> Option<Vec<PathBuf>> {
         source.is_file().then(|| vec![source.to_path_buf()])
     }
@@ -1266,4 +1267,73 @@ fn a_failing_write_undoes_the_rename() {
     let row = env.row(lo, mod_id).unwrap();
     assert_eq!(row.source_path, on);
     assert!(row.enabled);
+}
+
+// ---------------------------------------------- instance on another disk
+
+/// An instance on another disk than the data folder: Désinstaller puts the
+/// placed file in the trash of ITS disk (simulated: the rename into the data
+/// folder's trash fails the way a cross-disk rename does), nothing is lost,
+/// and the trash list and the emptying see it.
+#[test]
+fn uninstalling_from_an_instance_on_another_disk_uses_that_disks_trash() {
+    use crate::trash::{self, RecycleError, Recycler, Refusal};
+
+    struct Bin(PathBuf);
+    impl Recycler for Bin {
+        fn refusal_in_advance(&self, _: &Path, _: u64, _: u64) -> Option<Refusal> {
+            None
+        }
+        fn recycle(&self, path: &Path) -> std::result::Result<(), RecycleError> {
+            fs::create_dir_all(&self.0).unwrap();
+            fs::rename(path, self.0.join(path.file_name().unwrap()))
+                .map_err(|err| RecycleError::Failed(err.to_string()))
+        }
+    }
+
+    let env = env();
+    let disk = tempfile::tempdir().unwrap();
+    let disk_trash = disk.path().join(files::VOLUME_TRASH_NAME);
+    let lo = env.branch("placer", "Main");
+    let (mod_id, archive) = env.archived(lo, "sodium.jar");
+    let file = env.install_file(mod_id, "sodium.jar");
+
+    {
+        let _other_disk = files::simulated_volume::begin(disk_trash.clone());
+        env.uninstall(lo, mod_id).unwrap();
+    }
+
+    assert!(!file.exists(), "the file left the instance");
+    assert!(archive.is_file(), "the archive is untouched");
+    let kept: Vec<PathBuf> = fs::read_dir(&disk_trash)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(
+        kept.len(),
+        1,
+        "one item in the trash of the instance's disk"
+    );
+    assert_eq!(fs::read(&kept[0]).unwrap(), b"placed", "nothing lost");
+    assert!(
+        !files::trash_dir(env.root())
+            .join(kept[0].file_name().unwrap())
+            .exists(),
+        "and nothing in the data folder's trash"
+    );
+
+    // The list sees it, and so does the emptying.
+    let items = trash::list_items(env.root()).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].path, kept[0]);
+    let bin = disk.path().join("bin");
+    let report = trash::empty(&env.core, env.root(), &Bin(bin.clone())).unwrap();
+    assert_eq!(report.sent.len(), 1);
+    assert!(!kept[0].exists(), "gone from its trash");
+    assert_eq!(
+        fs::read(bin.join(kept[0].file_name().unwrap())).unwrap(),
+        b"placed"
+    );
+    assert!(trash::list_items(env.root()).unwrap().is_empty());
 }

@@ -1020,11 +1020,17 @@ pub trait GameAdapter: Send + Sync {
     /// uninstall. `None` means the caller only retracts the managed mod
     /// folder — a shared-install game, and an import whose files were never
     /// copied by ModLab.
+    ///
+    /// `instance_root` is the folder the instance really uses (its override
+    /// or its stored folder, wherever that is), `None` when the instance has
+    /// none. A game that keeps a record of what it placed validates that
+    /// record against it.
     fn retract_files(
         &self,
         _data_root: &Path,
         _mod_id: i64,
         _source: &Path,
+        _instance_root: Option<&Path>,
     ) -> Option<Vec<PathBuf>> {
         None
     }

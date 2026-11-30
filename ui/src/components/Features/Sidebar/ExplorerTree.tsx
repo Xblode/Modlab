@@ -1,5 +1,13 @@
 import { useRef, useState, type MouseEvent, type ReactNode } from "react";
-import type { Channel, DetectedGame, LoadoutDto } from "../../../api";
+import {
+  instanceMovePreview,
+  instanceMoveRun,
+  onInstanceMoveProgress,
+  pickPath,
+  type Channel,
+  type DetectedGame,
+  type LoadoutDto,
+} from "../../../api";
 import { presentCategory } from "../../../categoryIcon";
 import { Ico } from "../../../Ico";
 import {
@@ -8,12 +16,14 @@ import {
   ConfirmDialog,
   FavoriteButton,
   IconButton,
+  MoveProgress,
   PixelLoader,
   PopoverMenu,
   PopoverMenuEntries,
   SideEmpty,
   SideRow,
   Switch,
+  type MoveProgressValue,
   type PopoverMenuEntry,
 } from "../../ui";
 import "./sidebar-rows.css";
@@ -28,6 +38,14 @@ function RowMark({ children }: { children?: ReactNode }) {
 }
 
 export type FavoriteEntry = { loadout: LoadoutDto; short: string };
+
+/** The « Déplacer l'instance » confirmation: the dry run's report, a refusal to read, or an error. */
+type MoveAsk = {
+  loadout: LoadoutDto;
+  kind: "ask" | "refused" | "error";
+  body: string;
+  destination: string;
+};
 
 type CtxTarget = { kind: "game"; gameId: string } | { kind: "loadout"; loadoutId: number };
 
@@ -45,6 +63,7 @@ const LOADOUT_MENU_ITEMS: PopoverMenuEntry[] = [
     ],
   },
   { id: "fav", label: "Favoris", icon: "star" },
+  { id: "move", label: "Déplacer l’instance…", icon: "folder" },
   { id: "delete", label: "Supprimer…", icon: "trash", danger: true },
 ];
 
@@ -184,6 +203,7 @@ export function ExplorerTree({
   showEmptyCategories,
   onToggleShowEmptyCategories,
   runningLoadoutId,
+  onInstanceMoved,
 }: {
   favorites: FavoriteEntry[];
   games: DetectedGame[];
@@ -222,12 +242,19 @@ export function ExplorerTree({
   /** The instance whose game is running, if any. Only that row swaps its
    * channel dot for the pixel loader; every other instance keeps the dot. */
   runningLoadoutId: number | undefined;
+  /** An instance folder was moved: the shell reloads and tells the person. */
+  onInstanceMoved: (message: string) => void;
 }) {
   const [ctx, setCtx] = useState<{ x: number; y: number; target: CtxTarget } | null>(null);
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [draft, setDraft] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<LoadoutDto | null>(null);
+  const [moveAsk, setMoveAsk] = useState<MoveAsk | null>(null);
   const skipRename = useRef(false);
+  // The move in progress: the dialog shows its bar and cannot be closed meanwhile.
+  const [moveProgress, setMoveProgress] = useState<MoveProgressValue | null>(null);
+  const moveRunning = useRef(false);
+  const [moveBusy, setMoveBusy] = useState(false);
 
   function openLoadoutMenu(e: MouseEvent<HTMLElement>, loadoutId: number) {
     e.preventDefault();
@@ -284,12 +311,35 @@ export function ExplorerTree({
       onSetLoadoutChannel(targetId, item.id.slice("channel-".length) as Channel);
     } else if (item.id === "fav") onToggleFavorite(l.id);
     else if (item.id === "delete") setConfirmDelete(l);
+    else if (item.id === "move") void askMove(l);
+  }
+
+  /** Pick a folder, run the dry run, and open the confirmation with its report. */
+  async function askMove(l: LoadoutDto) {
+    try {
+      const picked = await pickPath("dir", null);
+      if (!picked) return;
+      const preview = await instanceMovePreview(l.id, picked);
+      setMoveAsk(
+        preview.refusal
+          ? { loadout: l, kind: "refused", body: preview.refusal, destination: picked }
+          : { loadout: l, kind: "ask", body: preview.report, destination: picked },
+      );
+    } catch (error) {
+      setMoveAsk({
+        loadout: l,
+        kind: "error",
+        body: error instanceof Error ? error.message : String(error),
+        destination: "",
+      });
+    }
   }
 
   function ctxMenuItems(target: CtxTarget): PopoverMenuEntry[] {
     if (target.kind === "game") return GAME_MENU_ITEMS;
     const fav = isFavorite(target.loadoutId);
-    return LOADOUT_MENU_ITEMS.map((it) =>
+    const game = loadouts.find((x) => x.id === target.loadoutId)?.gameId;
+    return LOADOUT_MENU_ITEMS.filter((it) => it.id !== "move" || game === "minecraft").map((it) =>
       it.id === "fav" ? { ...it, label: fav ? "Retirer des favoris" : "Ajouter aux favoris" } : it,
     );
   }
@@ -454,6 +504,48 @@ export function ExplorerTree({
             }}
           />
         </PopoverMenu>
+      ) : null}
+
+      {moveAsk ? (
+        <ConfirmDialog
+          title="Déplacer l’instance"
+          body={moveAsk.body}
+          confirmLabel={
+            moveAsk.kind === "ask"
+              ? "Déplacer"
+              : moveAsk.kind === "refused"
+                ? "Choisir un autre dossier"
+                : "Fermer"
+          }
+          extra={moveBusy ? <MoveProgress progress={moveProgress} /> : null}
+          onConfirm={async () => {
+            if (moveAsk.kind === "ask") {
+              moveRunning.current = true;
+              setMoveBusy(true);
+              setMoveProgress(null);
+              const loadoutId = moveAsk.loadout.id;
+              const unlisten = await onInstanceMoveProgress((p) => {
+                if (p.loadoutId === loadoutId) setMoveProgress(p);
+              });
+              try {
+                const result = await instanceMoveRun(loadoutId, moveAsk.destination);
+                onInstanceMoved(result.message);
+              } finally {
+                unlisten();
+                moveRunning.current = false;
+                setMoveBusy(false);
+                setMoveProgress(null);
+              }
+            } else if (moveAsk.kind === "refused") {
+              // Closing happens after this; the next pick opens its own dialog.
+              window.setTimeout(() => void askMove(moveAsk.loadout), 0);
+            }
+          }}
+          onClose={() => {
+            // A move that runs is not interrupted by a click outside.
+            if (!moveRunning.current) setMoveAsk(null);
+          }}
+        />
       ) : null}
 
       {confirmDelete ? (

@@ -75,7 +75,13 @@ fn is_forbidden(ch: char) -> bool {
 /// folder: `<data root>/instances/<dir_name>`. Read-only, creates nothing.
 #[must_use]
 pub fn instances_parent(data_root: &Path, dir_name: &str) -> PathBuf {
-    data_root.join("instances").join(dir_name)
+    instances_base(data_root).join(dir_name)
+}
+
+/// The folder that holds every instance folder ModLab makes by itself.
+#[must_use]
+pub fn instances_base(data_root: &Path) -> PathBuf {
+    data_root.join("instances")
 }
 
 /// The folder already stored for this instance. Does not assign one.
@@ -408,6 +414,8 @@ pub fn ensure_instance_root(
     let InstanceRootPolicy::PerInstanceRoot { dir_name, subdirs } = policy else {
         return Ok(None);
     };
+    // The folder is stored as a full path, whatever the root was given as.
+    let data_root = &crate::data_root::absolute(data_root)?;
     let Some(row) = core.instance_by_id(instance_id)? else {
         return Err(CoreError::Message(format!(
             "instance {instance_id} introuvable"
@@ -434,6 +442,76 @@ pub fn ensure_instance_root(
     ));
     tx.commit()?;
     Ok(Some(path))
+}
+
+/// Where a new instance gets its own folder: the data root and the game's
+/// policy. `None` at the call site means the game keeps a shared install (or
+/// the caller has no data root and leaves the folder to [`backfill`]).
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceFolder<'a> {
+    pub data_root: &'a Path,
+    pub policy: InstanceRootPolicy,
+}
+
+/// The one way to create an instance, all or nothing.
+///
+/// Order: check the name (valid, free for this game), create the instance
+/// folder when the game has one, then write the instance row, its folder, its
+/// base branch, whatever `fill` adds (an import) and the journal entry in ONE
+/// SQL transaction. When anything fails the transaction is rolled back (no
+/// row, no mod, no journal entry) and the folder this call created goes to
+/// the internal trash. Nothing already on disk is touched.
+///
+/// `fill` runs inside the transaction with the new base branch.
+pub fn create_instance<T>(
+    core: &Core,
+    folder: Option<InstanceFolder<'_>>,
+    game_id: &str,
+    name: &str,
+    fill: impl FnOnce(&Core, &loadout::Loadout) -> Result<T>,
+) -> Result<(loadout::Loadout, T)> {
+    let name = loadout::validate_instance_name(core, game_id, name)?;
+    let layout = match folder {
+        Some(InstanceFolder {
+            data_root,
+            policy: InstanceRootPolicy::PerInstanceRoot { dir_name, subdirs },
+        }) => {
+            let parent = instances_parent(data_root, dir_name);
+            let taken = core.stored_instance_roots()?;
+            let path = allocate_folder(&parent, &instance_slug(&name), &taken);
+            let created = create_layout_tracked(data_root, &path, subdirs)?;
+            Some((data_root, path, created))
+        }
+        _ => None,
+    };
+    let written = core.atomically(|| {
+        let instance_id = core.insert_instance(game_id, &name)?;
+        if let Some((_, path, _)) = &layout {
+            core.set_instance_root_path(instance_id, &path.display().to_string())?;
+        }
+        let id = core.insert_loadout(game_id, loadout::BASE_BRANCH_NAME, instance_id)?;
+        let created = loadout::loadout_from(id, loadout::BASE_BRANCH_NAME, instance_id, &name);
+        let extra = fill(core, &created)?;
+        let mut tx = Transaction::new(core, "loadout.create");
+        tx.step(format!(
+            "created instance '{name}' with branch '{}' (id {id}) for game '{game_id}'",
+            loadout::BASE_BRANCH_NAME
+        ));
+        if let Some((_, path, _)) = &layout {
+            tx.step(format!(
+                "dossier de l'instance {instance_id} : {}",
+                path.display()
+            ));
+        }
+        tx.commit()?;
+        Ok((created, extra))
+    });
+    if written.is_err() {
+        if let Some((data_root, _, created)) = &layout {
+            trash_created(data_root, created);
+        }
+    }
+    written
 }
 
 fn create_layout(root: &Path, subdirs: &[&str]) -> Result<()> {
@@ -843,5 +921,149 @@ mod tests {
             clear_instance_path(&core, made.instance_id, "mods_dir").unwrap();
             assert_eq!(core.event_count().unwrap(), before + 2);
         }
+    }
+
+    /// With a relative data root the instance folder is still allocated,
+    /// created and stored (`instance.root_path`) as a full path (D2).
+    #[test]
+    fn a_relative_data_root_stores_an_absolute_instance_root() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let core = Core::open_in_memory().unwrap();
+        let data = PathBuf::from(format!("modlab-d0-rel-inst-{}", std::process::id()));
+        let _cleanup = Cleanup(data.clone());
+        let policy = InstanceRootPolicy::PerInstanceRoot {
+            dir_name: "minecraft",
+            subdirs: &["mods"],
+        };
+        let created = loadout::create_instance(&core, "minecraft", "Pack").unwrap();
+
+        let root = ensure_instance_root(&core, &data, created.instance_id, policy)
+            .unwrap()
+            .unwrap();
+
+        assert!(root.is_absolute(), "{root:?}");
+        assert_eq!(
+            root,
+            crate::data_root::absolute(&data)
+                .unwrap()
+                .join("instances")
+                .join("minecraft")
+                .join(".pack")
+        );
+        let stored = stored_instance_root(&core, created.instance_id)
+            .unwrap()
+            .unwrap();
+        assert!(stored.is_absolute(), "{stored:?}");
+        assert_eq!(stored, root);
+        assert!(root.join("mods").is_dir());
+    }
+
+    const POLICY: InstanceRootPolicy = InstanceRootPolicy::PerInstanceRoot {
+        dir_name: "minecraft",
+        subdirs: &["mods"],
+    };
+
+    fn count(core: &Core, table: &str) -> i64 {
+        core.db
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn create_instance_writes_row_folder_branch_and_journal_together() {
+        let core = Core::open_in_memory().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let folder = InstanceFolder {
+            data_root: data.path(),
+            policy: POLICY,
+        };
+
+        let (created, ()) =
+            create_instance(&core, Some(folder), "minecraft", " Pack ", |_, _| Ok(())).unwrap();
+
+        assert_eq!(created.instance_name, "Pack");
+        assert_eq!(created.name, loadout::BASE_BRANCH_NAME);
+        let root = stored_instance_root(&core, created.instance_id)
+            .unwrap()
+            .unwrap();
+        assert!(root.join("mods").is_dir());
+        assert_eq!(count(&core, "loadout"), 1);
+        assert_eq!(count(&core, "event"), 1);
+        // A name already taken is refused before any folder is made.
+        let again = create_instance(&core, Some(folder), "minecraft", "pack", |_, _| Ok(()));
+        assert!(again.is_err());
+        assert_eq!(count(&core, "instance"), 1);
+        assert_eq!(fs::read_dir(root.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_folder_creation_leaves_nothing_in_the_database() {
+        let core = Core::open_in_memory().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let data_root = scratch.path().join("not-a-folder");
+        fs::write(&data_root, b"a file where the data root should be").unwrap();
+        let folder = InstanceFolder {
+            data_root: &data_root,
+            policy: POLICY,
+        };
+
+        let result = create_instance(&core, Some(folder), "minecraft", "Pack", |_, _| Ok(()));
+
+        assert!(result.is_err());
+        assert!(loadout::list(&core).unwrap().is_empty());
+        assert_eq!(count(&core, "instance"), 0);
+        assert_eq!(count(&core, "loadout"), 0);
+        assert_eq!(count(&core, "event"), 0);
+        assert_eq!(
+            fs::read(&data_root).unwrap(),
+            b"a file where the data root should be"
+        );
+    }
+
+    #[test]
+    fn a_failure_in_the_middle_of_an_import_rolls_back_and_trashes_the_folder() {
+        let core = Core::open_in_memory().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let folder = InstanceFolder {
+            data_root: data.path(),
+            policy: POLICY,
+        };
+        let entries = [
+            loadout::ImportEntry {
+                name: "A".into(),
+                source_path: data.path().join("a.jar"),
+                enabled: true,
+                version: None,
+            },
+            loadout::ImportEntry {
+                name: "B".into(),
+                source_path: data.path().join("b.jar"),
+                enabled: false,
+                version: None,
+            },
+        ];
+
+        let result: Result<(loadout::Loadout, ())> =
+            create_instance(&core, Some(folder), "minecraft", "Pack", |core, created| {
+                loadout::import_mods(core, created.id, &entries)?;
+                Err(CoreError::Message("boom after the mods".to_string()))
+            });
+
+        assert!(result.is_err());
+        for table in ["instance", "loadout", "loadout_entry", "mod_", "event"] {
+            assert_eq!(count(&core, table), 0, "{table}");
+        }
+        let parent = instances_parent(data.path(), "minecraft");
+        let left = fs::read_dir(&parent).map_or(0, Iterator::count);
+        assert_eq!(left, 0, "the folder it made left {parent:?}");
+        // The name is free again.
+        assert!(loadout::create_instance(&core, "minecraft", "Pack").is_ok());
     }
 }

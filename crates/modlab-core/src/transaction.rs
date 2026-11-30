@@ -548,7 +548,8 @@ mod tests {
     }
 
     fn loadout_with_one_mod(core: &Core) -> (i64, i64) {
-        let lo = crate::loadout::create(core, "skyrimse", "Test").unwrap();
+        let name = format!("Test {}", crate::loadout::list(core).unwrap().len());
+        let lo = crate::loadout::create(core, "skyrimse", &name).unwrap();
         crate::loadout::import_mods(
             core,
             lo.id,
@@ -772,5 +773,41 @@ mod tests {
         let dirty = dirty_summary(&core, lo.id).unwrap();
         assert_eq!(dirty.plus, 1, "only the enabled newcomer counts");
         assert_eq!(dirty.minus, 0);
+    }
+
+    #[test]
+    fn snapshot_then_rollback_round_trip_current_behavior() {
+        // D1 will change this if revisions move; today one snapshot restores.
+        let core = Core::open_in_memory().unwrap();
+        let (lo, mod_id) = loadout_with_one_mod(&core);
+        snapshot_loadout(&core, lo).unwrap();
+        core.set_loadout_entry_enabled(lo, mod_id, false).unwrap();
+
+        assert_eq!(rollback_loadout(&core, lo).unwrap(), 1);
+
+        let rows = crate::loadout::entries(&core, lo).unwrap();
+        assert!(rows[0].enabled);
+        assert_eq!(revision_count(&core, lo).unwrap(), 1);
+    }
+
+    #[test]
+    fn only_the_last_5000_snapshot_events_are_scanned_current_behavior() {
+        // D1 will change this: a loadout whose last snapshot is older than
+        // the 5000 most recent snapshot events (of any loadout) is invisible:
+        // rollback refuses and revision_count reads 0.
+        let core = Core::open_in_memory().unwrap();
+        let (old, _) = loadout_with_one_mod(&core);
+        let other = crate::loadout::create(&core, "skyrimse", "Other").unwrap();
+        snapshot_loadout(&core, old).unwrap();
+        for _ in 0..SNAPSHOT_SCAN_LIMIT {
+            snapshot_loadout(&core, other.id).unwrap();
+        }
+
+        assert!(rollback_loadout(&core, old).is_err());
+        assert_eq!(revision_count(&core, old).unwrap(), 0);
+        assert_eq!(
+            revision_count(&core, other.id).unwrap(),
+            i64::try_from(SNAPSHOT_SCAN_LIMIT).unwrap()
+        );
     }
 }

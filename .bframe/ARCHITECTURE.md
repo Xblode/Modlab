@@ -146,15 +146,12 @@ SQLite via `rusqlite` avec SQLite embarqué (`crates/modlab-core/Cargo.toml:9`).
 
 ### 5.2 Résolution de la racine des données
 
-`resolve_data_root` (`crates/modlab-core/src/data_root.rs:1-8,16-37`) choisit, dans cet ordre :
+La racine est un chemin complet (`data_root::absolute`) que rien ne devine. `resolve_data_root` (`crates/modlab-core/src/data_root.rs`) la prend, dans cet ordre :
 
-1. la variable d'environnement `MODLAB_DATA_ROOT`, si elle existe ;
-2. `F:\ModLab`, si sa base y est ;
-3. `.modlab-dev` (dossier relatif, ignoré par git), si sa base y est ;
-4. `F:\ModLab`, si ce dossier existe ;
-5. `.modlab-dev`.
+1. la variable d'environnement `MODLAB_DATA_ROOT` (développement et tests), si elle existe ;
+2. le dossier retenu dans `%LOCALAPPDATA%\ModLab\settings.json` (champ `dataRoot`).
 
-L'UI et la CLI utilisent cette même fonction. La base est `db/modlab.db` ; un ancien `modlab.db` à plat est encore ouvert (`data_root.rs:49-67`).
+Si aucun des deux n'existe (premier lancement), l'hôte Tauri démarre sans moteur et la fenêtre ne montre que la petite boîte « Où ranger les données de ModLab ? » : dossier proposé (des données existantes trouvées, sinon `ModLab` sur le disque local le plus libre), taille et espace libre, « Changer… » (sélecteur Windows), « Continuer ». Le réglage n'est écrit qu'après « Continuer », une fois la base ouverte ; l'hôte ouvre alors la base (`start_engine`) sans relance. La CLI ne lit pas ce réglage : elle exige `--data-root` ou `MODLAB_DATA_ROOT`. Au premier démarrage sur une base, `path_repair` rend absolus les chemins relatifs qu'elle contient (copie de sécurité `modlab.db.before-absolute-paths.bak`, une seule fois). La base est `db/modlab.db` ; un ancien `modlab.db` à plat est encore ouvert (`data_root.rs:49-67`).
 
 ### 5.3 Disposition des dossiers sous la racine
 

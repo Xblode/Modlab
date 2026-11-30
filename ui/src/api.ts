@@ -685,6 +685,8 @@ export type EmptyTrashResult = {
   lost: TrashItem[];
   archivesReleased: number;
   journalError: string | null;
+  /** A trash that could not be read was skipped, in French. */
+  warnings: string[];
 };
 
 /** What the dedicated permanent deletion did. `sent` went to the Windows bin
@@ -697,6 +699,8 @@ export type DeleteTrashResult = {
   lost: TrashItem[];
   archivesReleased: number;
   journalError: string | null;
+  /** A trash that could not be read was skipped, in French. */
+  warnings: string[];
 };
 
 /** What « Vider la corbeille » would do, before any action. `blocked` are the
@@ -710,6 +714,8 @@ export type TrashPreview = {
   blocked: TrashItem[];
   /** Would go if the Windows bin had room: never offered for deletion. */
   noRoom: TrashItem[];
+  /** A trash that could not be read was skipped, in French. */
+  warnings: string[];
 };
 
 /** Item count and size of the internal trash. `null` outside the Tauri shell. */
@@ -778,6 +784,127 @@ export async function freeSpaceRun(archiveIds: number[]): Promise<FreeSpaceResul
   if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<FreeSpaceResult>("free_space_run", { archiveIds });
+}
+
+/** What the dry run of « Déplacer l'instance… » found. Nothing was changed. */
+export type InstanceMovePreview = {
+  from: string;
+  to: string;
+  files: number;
+  bytes: number;
+  sameVolume: boolean;
+  freeBytes: number | null;
+  neededBytes: number;
+  unlinkedFiles: number;
+  unlinkedBytes: number;
+  /** French. Why the move cannot go ahead; null when it can. */
+  refusal: string | null;
+  /** French. The report the confirmation shows. */
+  report: string;
+};
+
+export type InstanceMoveResult = {
+  from: string;
+  to: string;
+  /** A copy leaves the old folder in place; the host then sends it to the Windows bin (the message says so, or where it stayed). */
+  keptOld: boolean;
+  message: string;
+};
+
+/** Dry run of the move of an instance folder to `destination`. Changes nothing. */
+export async function instanceMovePreview(
+  loadoutId: number,
+  destination: string,
+): Promise<InstanceMovePreview> {
+  if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<InstanceMovePreview>("instance_move_preview", { loadoutId, destination });
+}
+
+/** Move the instance folder and the database. Refused while a game, an install or a
+ * download runs. After a copy between disks the old folder goes to the Windows bin by itself. */
+export async function instanceMoveRun(
+  loadoutId: number,
+  destination: string,
+): Promise<InstanceMoveResult> {
+  if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<InstanceMoveResult>("instance_move_run", { loadoutId, destination });
+}
+
+/** Progress of a move: bytes over the whole job (copy, then check), `phase` is the label. */
+export type DataMovePhase = "copy" | "verify" | "database";
+export type DataMoveProgress = { phase: DataMovePhase; done: number; total: number };
+export type InstanceMoveProgress = {
+  loadoutId: number;
+  phase: "copy" | "verify";
+  done: number;
+  total: number;
+};
+
+/** Follow « Déplacer l'instance » (events `instance-move://progress`). Returns the unlisten function. */
+export async function onInstanceMoveProgress(
+  handler: (progress: InstanceMoveProgress) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<InstanceMoveProgress>("instance-move://progress", (e) => handler(e.payload));
+}
+
+/** Follow « Déplacer les données » (events `data-move://progress`). Returns the unlisten function. */
+export async function onDataMoveProgress(
+  handler: (progress: DataMoveProgress) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<DataMoveProgress>("data-move://progress", (e) => handler(e.payload));
+}
+
+/** What the dry run of « Déplacer les données » found. Nothing was changed. */
+export type DataMovePreview = {
+  from: string;
+  to: string;
+  files: number;
+  bytes: number;
+  /** Of `bytes`, the internal trash. */
+  trashBytes: number;
+  sameVolume: boolean;
+  freeBytes: number | null;
+  neededBytes: number;
+  /** Hard links between two files of the root that a copy recreates (no extra room). */
+  relinkedFiles: number;
+  relinkedBytes: number;
+  /** Files linked to something outside the root: they become plain copies. */
+  unlinkedFiles: number;
+  unlinkedBytes: number;
+  /** French. Why the move cannot go ahead; null when it can. */
+  refusal: string | null;
+  /** French. The report the confirmation shows. */
+  report: string;
+};
+
+export type DataMoveResult = {
+  from: string;
+  to: string;
+  /** A copy leaves the old root in place; the next start sends it to the Windows bin. */
+  keptOld: boolean;
+  message: string;
+};
+
+/** Dry run of the move of the whole data root to `destination`. Changes nothing. */
+export async function dataMovePreview(destination: string): Promise<DataMovePreview> {
+  if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<DataMovePreview>("data_move_preview", { destination });
+}
+
+/** Move the data root. Refused while anything runs (game, install, download, trash,
+ * free space, another move). The app restarts by itself right after a success; until
+ * then the window must stay blocked. */
+export async function dataMoveRun(destination: string): Promise<DataMoveResult> {
+  if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<DataMoveResult>("data_move_run", { destination });
 }
 
 /**
@@ -2819,4 +2946,50 @@ function previewConflicts(): LoadoutConflicts {
  */
 function previewLoadoutVersion(): LoadoutVersion {
   return { revision: 12, dirtyPlus: 1, dirtyMinus: 0 };
+}
+
+/** A folder offered for the data, with what the person needs to judge it. */
+export type DataRootChoice = {
+  path: string;
+  /** ModLab data (a database) is already there. */
+  existingData: boolean;
+  sizeBytes: number;
+  freeBytes: number | null;
+};
+
+export type DataRootStatus = {
+  /** The engine is open: the rest of the app can be shown. */
+  ready: boolean;
+  dataRoot: string | null;
+  proposal: DataRootChoice | null;
+  /** Why the remembered folder could not be opened. */
+  error: string | null;
+};
+
+/** First launch: is the data folder known and open, or must the person choose? */
+export async function dataRootStatus(): Promise<DataRootStatus> {
+  if (!isTauri()) {
+    return { ready: true, dataRoot: null, proposal: null, error: null };
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<DataRootStatus>("data_root_status");
+}
+
+/** Size and free room of a folder the person picked. */
+export async function describeDataRoot(path: string): Promise<DataRootChoice> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<DataRootChoice>("describe_data_root", { path });
+}
+
+/** « Continuer » : open the folder, remember it, start the engine. */
+export async function confirmDataRoot(path: string): Promise<void> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("confirm_data_root", { path });
+}
+
+/** A message the start-up left for the person (shown once), if any. */
+export async function startupNotice(): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string | null>("startup_notice");
 }

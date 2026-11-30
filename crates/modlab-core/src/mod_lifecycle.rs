@@ -555,9 +555,22 @@ fn placed_files(
     if row.status != STATUS_INSTALLED {
         return Ok(Vec::new());
     }
+    // The folder the instance really uses, wherever it sits, so a game can
+    // check its record of placed files against it.
+    let instance_root = loadout::list(core)?
+        .into_iter()
+        .find(|branch| branch.id == loadout_id)
+        .and_then(|branch| crate::instance_root::effective_instance_root(core, branch.instance_id));
     let listed = registry
         .for_loadout(core, loadout_id)?
-        .and_then(|adapter| adapter.retract_files(data_root, mod_id, &row.source_path))
+        .and_then(|adapter| {
+            adapter.retract_files(
+                data_root,
+                mod_id,
+                &row.source_path,
+                instance_root.as_deref(),
+            )
+        })
         .unwrap_or_default();
     // A safety belt on the game's answer: the line's own archive and anything
     // in the downloads folder is never an installed file, whatever the game

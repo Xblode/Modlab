@@ -71,6 +71,8 @@ pub(crate) struct TrashPreviewDto {
     /// Items the bin would take if it had room (full, or filled by the items
     /// before). Never offered for deletion: empty the Windows bin, try again.
     pub no_room: Vec<TrashItemDto>,
+    /// What could not be read while listing (a trash skipped), in French.
+    pub warnings: Vec<String>,
 }
 
 /// What `empty_trash` did. `too_big` is what the interface offers to delete
@@ -88,6 +90,7 @@ pub(crate) struct EmptyTrashDto {
     pub lost: Vec<TrashItemDto>,
     pub archives_released: usize,
     pub journal_error: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 /// What `delete_unrecyclable_trash` did.
@@ -101,6 +104,7 @@ pub(crate) struct DeleteTrashDto {
     pub lost: Vec<TrashItemDto>,
     pub archives_released: usize,
     pub journal_error: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 /// How many items the internal trash holds and how big they are. Walks every
@@ -200,6 +204,7 @@ pub(crate) fn run_preview(
         going_bytes: preview.going.bytes,
         blocked: dtos(preview.blocked),
         no_room: dtos(preview.no_room),
+        warnings: preview.warnings,
     })
 }
 
@@ -214,7 +219,8 @@ pub(crate) fn run_empty(
 ) -> Result<EmptyTrashDto, String> {
     let _run = state.claim_trash_run()?;
     refuse_if_busy(state, background_pass)?;
-    let items = trash::list_items(&state.data_root).map_err(|e| e.to_string())?;
+    let (items, warnings) =
+        trash::list_with_warnings(&state.data_root).map_err(|e| e.to_string())?;
     let core = state.core.lock().map_err(|e| e.to_string())?;
     let report = trash::empty_listed(&core, recycler, &items).map_err(|e| e.to_string())?;
     eprintln!(
@@ -247,6 +253,7 @@ pub(crate) fn run_empty(
         lost: dtos(report.lost),
         archives_released: report.archives_released,
         journal_error: report.journal_error,
+        warnings,
     })
 }
 
@@ -260,7 +267,8 @@ pub(crate) fn run_delete(
 ) -> Result<DeleteTrashDto, String> {
     let _run = state.claim_trash_run()?;
     refuse_if_busy(state, background_pass)?;
-    let items = trash::list_items(&state.data_root).map_err(|e| e.to_string())?;
+    let (items, warnings) =
+        trash::list_with_warnings(&state.data_root).map_err(|e| e.to_string())?;
     let core = state.core.lock().map_err(|e| e.to_string())?;
     let report = trash::delete_listed(&core, &state.data_root, recycler, &items, names)
         .map_err(|e| e.to_string())?;
@@ -272,6 +280,7 @@ pub(crate) fn run_delete(
         lost: dtos(report.lost),
         archives_released: report.archives_released,
         journal_error: report.journal_error,
+        warnings,
     })
 }
 

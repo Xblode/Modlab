@@ -556,6 +556,10 @@ fn run_minecraft_smoke_session(
         return;
     }
     let session = GameSessionGuard(&state.game_running);
+    if let Err(why) = state.refuse_if_moving() {
+        let _ = done.send(Err(why));
+        return;
+    }
     begin_session_tracking(&state, loadout_id);
 
     let prepared = match prepare_minecraft_launch(&state, loadout_id, &player_name) {
@@ -678,6 +682,10 @@ fn run_minecraft_session(
         return;
     }
     let session = GameSessionGuard(&state.game_running);
+    if let Err(why) = state.refuse_if_moving() {
+        let _ = started.send(Err(why));
+        return;
+    }
     begin_session_tracking(&state, loadout_id);
 
     let prepared = match prepare_minecraft_launch(&state, loadout_id, &player_name) {
@@ -1056,6 +1064,10 @@ fn run_game_session(
         return;
     }
     let session = GameSessionGuard(&state.game_running);
+    if let Err(why) = state.refuse_if_moving() {
+        let _ = started.send(Err(why));
+        return;
+    }
     begin_session_tracking(&state, loadout_id);
 
     let mut launched = match start_game_session(&state, loadout_id) {

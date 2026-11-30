@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Button } from "../atoms/Button";
 import { Dialog } from "./Dialog";
 
@@ -13,6 +13,7 @@ export function ConfirmDialog({
   danger,
   onConfirm,
   onClose,
+  extra,
 }: {
   title: string;
   body: string;
@@ -21,6 +22,8 @@ export function ConfirmDialog({
   danger?: boolean;
   onConfirm: () => void | Promise<void>;
   onClose: () => void;
+  /** Shown under the body (a progress line while the action runs). */
+  extra?: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -60,6 +63,7 @@ export function ConfirmDialog({
       }
     >
       <p className="modal-copy">{body}</p>
+      {extra}
       {message ? <p className="modal-error">{message}</p> : null}
     </Dialog>
   );

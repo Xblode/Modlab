@@ -182,7 +182,8 @@ export default function App() {
 
   useEffect(() => {
     if (toast == null) return;
-    const t = window.setTimeout(() => setToast(null), 2800);
+    // A long message (where an old folder stayed) needs time to be read.
+    const t = window.setTimeout(() => setToast(null), Math.max(2800, toast.length * 70));
     return () => window.clearTimeout(t);
   }, [toast]);
 
@@ -443,6 +444,10 @@ export default function App() {
           onRenameLoadoutById={(id, name) => void instance.renameLoadoutById(id, name)}
           onSetLoadoutChannelById={(id, channel) => void instance.setLoadoutChannelById(id, channel)}
           onDeleteLoadout={(id) => void instance.deleteLoadoutById(id)}
+          onInstanceMoved={(message) => {
+            void session.refresh(session.activeLoadout?.id ?? null);
+            setToast(message);
+          }}
           onRestoreLoadout={(id, name) => instance.restoreLoadoutById(id, name)}
           onOpenTransactions={() => dock.setTxOpen(true)}
           settingsMenu={nav.settingsMenu}

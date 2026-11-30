@@ -27,6 +27,10 @@ Prérequis : Node.js avec npm (pas pnpm ni yarn), Rust, et sous Windows les outi
 
 Logique de **session et navigation** du shell, pas le rendu des écrans de jeu. Le cadre visuel est `components/Layout/LayoutShell.tsx` ; `App.tsx` est le **composeur** qui branche la sidebar, l'en-tête d'instance, la barre d'outils, les spaces et les appels Tauri.
 
+**Premier lancement** : `main.tsx` enveloppe `App` dans `components/Features/Onboarding/DataRootGate.tsx`. Tant que le dossier des données n'est pas connu et ouvert par l'hôte (`data_root_status`), seule la petite fenêtre « Où ranger les données de ModLab ? » est montée (composant `Dialog`, sélecteur de dossier natif via `pickPath`) ; `App` n'appelle donc rien avant « Continuer » (`confirm_data_root`). Le même composant affiche une fois le message de démarrage (`startup_notice`, ex. chemins relatifs non réparés).
+
+**Déplacer** : `Settings/DataMoveButton.tsx` (Réglages → Données, à côté du dossier) : sélecteur de dossier, essai à blanc dans `ConfirmDialog`, puis `Dialog` bloquant avec `MoveProgress` (`components/ui/molecules`, ligne `.job` + barre) jusqu'au redémarrage ; « Déplacer l'instance… » (`ExplorerTree`) affiche la même progression dans sa confirmation. Après un déplacement vers un autre disque, l'ancien dossier part tout seul à la corbeille Windows (instance : tout de suite ; données : au démarrage suivant) et le toast dit où il est resté si Windows refuse.
+
 Fichiers clés :
 
 - `useShellSession.ts` : snapshot du shell, instance et branche courantes, rafraîchissements.

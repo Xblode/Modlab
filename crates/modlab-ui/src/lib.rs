@@ -5,12 +5,14 @@ pub mod browser;
 mod commands;
 mod download_progress;
 pub mod downloads;
+mod first_run;
 mod install_progress;
 mod ipc_paths;
 #[cfg(test)]
 mod lot_b_tests;
 #[cfg(test)]
 mod mod_table_tests;
+mod move_progress;
 mod msa_store;
 mod pack_install;
 mod paths;
@@ -101,6 +103,9 @@ impl AppState {
                 "De l'espace est en train d'être libéré : réessaie dans un instant.".into(),
             );
         }
+        if busy.contains(&MOVE_RUN) {
+            return Err("Un déplacement est en cours : réessaie quand il est fini.".into());
+        }
         if !busy.insert(mod_id) {
             return Err("Ce mod a déjà une opération en cours.".into());
         }
@@ -135,6 +140,11 @@ impl AppState {
                 "De l'espace est en train d'être libéré : réessaie dans un instant.".into(),
             );
         }
+        if busy.contains(&MOVE_RUN) {
+            return Err(
+                "Un déplacement est en cours : vide la corbeille quand il est fini.".into(),
+            );
+        }
         if !busy.is_empty() {
             return Err(
                 "Un mod est en cours d'installation, de désinstallation ou de suppression : vide la corbeille quand c'est fini."
@@ -165,6 +175,11 @@ impl AppState {
                     .into(),
             );
         }
+        if busy.contains(&MOVE_RUN) {
+            return Err(
+                "Un déplacement est en cours : libère de l'espace quand il est fini.".into(),
+            );
+        }
         if !busy.is_empty() {
             return Err(
                 "Un mod est en cours d'installation, de désinstallation ou de suppression : libère de l'espace quand c'est fini."
@@ -177,6 +192,65 @@ impl AppState {
             state: self,
             mod_id: FREE_SPACE_RUN,
         })
+    }
+}
+
+/// The `busy_mods` entry that stands for « a move is running » (an instance
+/// folder or the whole data root). Same rule as [`TRASH_RUN`]: no real mod has
+/// this id, and while it is there every other claim is refused.
+const MOVE_RUN: i64 = i64::MIN + 2;
+
+impl AppState {
+    /// Claim the whole app for one move (« Déplacer l'instance » or
+    /// « Déplacer les données »): refused if any mod operation, the trash run,
+    /// a free-space run or another move holds a claim; while held, every other
+    /// claim is refused (one step under the `busy_mods` lock).
+    pub(crate) fn claim_move_run(&self) -> Result<ModBusyGuard<'_>, String> {
+        let mut busy = self.busy_mods.lock().map_err(|e| e.to_string())?;
+        if busy.contains(&MOVE_RUN) {
+            return Err("Un déplacement est déjà en cours.".into());
+        }
+        if busy.contains(&TRASH_RUN) {
+            return Err(
+                "La corbeille est en train d'être vidée : déplace quand c'est fini.".into(),
+            );
+        }
+        if busy.contains(&FREE_SPACE_RUN) {
+            return Err(
+                "De l'espace est en train d'être libéré : déplace quand c'est fini.".into(),
+            );
+        }
+        if !busy.is_empty() {
+            return Err(
+                "Un mod est en cours d'installation, de désinstallation ou de suppression : déplace quand c'est fini."
+                    .into(),
+            );
+        }
+        busy.insert(MOVE_RUN);
+        drop(busy);
+        Ok(ModBusyGuard {
+            state: self,
+            mod_id: MOVE_RUN,
+        })
+    }
+
+    /// Refuse to start a download, to file one, or to launch a game while a
+    /// move holds its claim (the folders are being carried; after a data move
+    /// that succeeded the claim stays until the app restarts).
+    pub(crate) fn refuse_if_moving(&self) -> Result<(), String> {
+        if self.move_running() {
+            return Err("Un déplacement est en cours : réessaie quand il est fini.".into());
+        }
+        Ok(())
+    }
+
+    /// True while a move holds its claim (for ever after a data move that
+    /// succeeded: the app restarts).
+    pub(crate) fn move_running(&self) -> bool {
+        self.busy_mods
+            .lock()
+            .map(|busy| busy.contains(&MOVE_RUN))
+            .unwrap_or(true)
     }
 }
 
@@ -312,10 +386,6 @@ pub(crate) fn detect_games() -> Vec<DetectedGameDto> {
             })
         })
         .collect()
-}
-
-pub(crate) fn resolve_data_root() -> PathBuf {
-    modlab_core::resolve_data_root()
 }
 
 pub(crate) fn open_core(data_root: &std::path::Path) -> Result<Core, String> {
@@ -934,59 +1004,148 @@ pub(crate) fn instance_plugins_txt(data_root: &Path, loadout_id: i64) -> PathBuf
         .join("plugins.txt")
 }
 
-pub fn run() {
-    let data_root = resolve_data_root();
-    let core = open_core(&data_root).expect("failed to open the ModLab engine");
+/// Open the database in `data_root`, repair what needs it, and manage the
+/// engine state. Called at start-up when the folder is known, or by
+/// `confirm_data_root` after the first-launch dialog. The window is only
+/// shown the rest of the app once this has succeeded.
+pub(crate) fn start_engine(app: &tauri::AppHandle, data_root: PathBuf) -> Result<(), String> {
+    use tauri::Manager;
+    let core = open_core(&data_root)?;
     let _ = core.log_event("ui.started", "{}");
+    // Once per database: relative paths (stored while the root was relative)
+    // become full paths. A safety copy of the database is taken first. A
+    // refusal or a failure is shown to the person, never silent.
+    let launch_dir = std::env::current_dir().map_err(|e| e.to_string())?;
+    let notice =
+        match modlab_core::path_repair::repair_relative_paths(&core, &data_root, &launch_dir) {
+            Ok(report) => report.notice(),
+            Err(e) => {
+                eprintln!("[repair] chemins relatifs : {e}");
+                Some(format!(
+                    "La réparation des chemins enregistrés a échoué : {e}. Rien n'a été modifié."
+                ))
+            }
+        };
+    // Once: mods installed before the flag started enabled (a safety copy of
+    // the database is taken first). A failure only prints: the next start
+    // tries again.
+    if let Err(e) = modlab_core::enabled_repair::repair_enabled_flags(&core, registry(), &data_root)
+    {
+        eprintln!("[repair] cases des mods installés : {e}");
+    }
+    // A register that still names the folder an instance moved away from (the
+    // app stopped between the database and the registers) is put right. A
+    // failure only prints: the next start tries again.
+    match modlab_core::instance_move::repair_registers_after_moves(&core, &data_root) {
+        Ok(0) => {}
+        Ok(lines) => {
+            eprintln!("[repair] registres après déplacement : {lines} ligne(s) corrigée(s)")
+        }
+        Err(e) => eprintln!("[repair] registres après déplacement : {e}"),
+    }
+    // What a crash left of a copy towards another disk goes to the internal
+    // trash of its disk (never deleted) and is said in the start-up notice.
+    let leftover = modlab_core::data_root::settings_file()
+        .map(|file| modlab_core::move_marker::file_beside(&file))
+        .and_then(|marker| {
+            modlab_core::move_marker::sentence(&modlab_core::move_marker::recover(
+                &marker, &data_root,
+            ))
+        });
+    let notice = match (notice, leftover) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b),
+    };
     backfill_instance_roots(&core, &data_root);
+
+    let managed = app.manage(AppState {
+        core: Mutex::new(core),
+        data_root,
+        game_running: AtomicBool::new(false),
+        session_stop: AtomicBool::new(false),
+        minecraft_pid: Mutex::new(None),
+        active_session_loadout: Mutex::new(None),
+        active_game: Mutex::new(None),
+        active_loadout: Mutex::new(None),
+        in_flight: Mutex::new(Vec::new()),
+        browser_page: Mutex::new(None),
+        pending_origins: Mutex::new(Vec::new()),
+        last_session: Mutex::new(None),
+        busy_mods: Mutex::new(HashSet::new()),
+        msa_pending: Mutex::new(None),
+    });
+    if !managed {
+        return Err("Les données sont déjà ouvertes.".to_string());
+    }
+    // The engine runs on this root without error: if a data move left the old
+    // root behind, it goes to the Windows recycle bin now, once. The active
+    // root is never touched; a refusal keeps the folder and is said.
+    let released = {
+        let state = app.state::<AppState>();
+        state.core.lock().ok().and_then(|core| {
+            commands::data_move::release_old_root_at_start(
+                &core,
+                &state.data_root,
+                &win_recycler::WindowsRecycler::new(),
+            )
+        })
+    };
+    let notice = match (notice, released) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b),
+    };
+    if let Some(facts) = app.try_state::<first_run::StartupFacts>() {
+        if let Ok(mut slot) = facts.error.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = facts.notice.lock() {
+            *slot = notice;
+        }
+    }
+    // The Core is open and the state is managed: the pass over the archives
+    // already on disk can start, off the UI thread.
+    reconcile::start(app);
+    Ok(())
+}
+
+pub fn run() {
+    // The folder is the variable or the remembered choice. When neither exists
+    // the engine is not opened here: the window asks first (`first_run`).
+    // A remembered folder that is gone is not opened (nothing is created): the
+    // window says so and asks.
+    let first_run::Startup {
+        root: known_root,
+        facts: startup_facts,
+    } = first_run::startup();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState {
-            core: Mutex::new(core),
-            data_root,
-            game_running: AtomicBool::new(false),
-            session_stop: AtomicBool::new(false),
-            minecraft_pid: Mutex::new(None),
-            active_session_loadout: Mutex::new(None),
-            active_game: Mutex::new(None),
-            active_loadout: Mutex::new(None),
-            in_flight: Mutex::new(Vec::new()),
-            browser_page: Mutex::new(None),
-            pending_origins: Mutex::new(Vec::new()),
-            last_session: Mutex::new(None),
-            busy_mods: Mutex::new(HashSet::new()),
-            msa_pending: Mutex::new(None),
-        })
         .manage(reconcile::ReconcileTask::default())
-        .setup(|app| {
+        .manage(startup_facts)
+        .setup(move |app| {
             // Must happen here, before the event loop runs — see
             // `browser::create_parked` for why lazy creation deadlocks.
             if let Err(e) = browser::create_parked(app.handle()) {
                 eprintln!("[browser] indisponible : {e}");
             }
-            // The Core is open and the state is managed: the pass over the
-            // archives already on disk can start, off the UI thread.
-            reconcile::start(app.handle());
-            // Once: mods installed before the flag started enabled (a safety
-            // copy of the database is taken first). A failure only prints:
-            // the next start tries again.
-            {
-                let state = tauri::Manager::state::<AppState>(app);
-                let outcome = state.core.lock().ok().map(|core| {
-                    modlab_core::enabled_repair::repair_enabled_flags(
-                        &core,
-                        registry(),
-                        &state.data_root,
-                    )
-                });
-                if let Some(Err(e)) = outcome {
-                    eprintln!("[repair] cases des mods installés : {e}");
+            if let Some(root) = known_root.clone() {
+                if let Err(e) = start_engine(app.handle(), root) {
+                    eprintln!("[données] {e}");
+                    let message = format!("Impossible d'ouvrir les données de ModLab : {e}");
+                    if let Some(facts) = tauri::Manager::try_state::<first_run::StartupFacts>(app) {
+                        if let Ok(mut slot) = facts.error.lock() {
+                            *slot = Some(message);
+                        }
+                    }
                 }
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            first_run::data_root_status,
+            first_run::describe_data_root,
+            first_run::confirm_data_root,
+            first_run::startup_notice,
             commands::shell::get_shell_snapshot,
             commands::shell::run_powershell,
             commands::paths::game_path_slots,
@@ -1047,6 +1206,10 @@ pub fn run() {
             commands::trash::delete_unrecyclable_trash,
             commands::free_space::free_space_preview,
             commands::free_space::free_space_run,
+            commands::instance_move::instance_move_preview,
+            commands::instance_move::instance_move_run,
+            commands::data_move::data_move_preview,
+            commands::data_move::data_move_run,
             commands::redownload::redownload_mod,
             commands::browser::reveal_path,
             commands::browser::reveal_instance_folder,

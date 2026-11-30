@@ -1,6 +1,8 @@
-//! The internal trash (`<data root>/trash`): what is in it, how it goes to the
-//! operating system's recycle bin, and the one permanent deletion ModLab
-//! allows itself.
+//! The internal trash (`<data root>/trash`, plus the `ModLab-trash` folder of
+//! each other disk that holds an instance, see [`files::trash_dirs`]): what is
+//! in it, how it goes to the operating system's recycle bin, and the one
+//! permanent deletion ModLab allows itself. Every rule below applies the same
+//! way to each of these trashes.
 //!
 //! Everything ModLab removes lands in the internal trash first
 //! ([`crate::files::move_to_trash`]). Two things leave it:
@@ -32,7 +34,9 @@ use crate::{archives, files, mod_measure, Core, CoreError, Result};
 /// One top-level entry of the internal trash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashItem {
-    /// File or folder name inside `trash/`.
+    /// File or folder name inside its trash. Unique in a listing: an item of
+    /// another disk's trash whose name is already taken gets the disk added
+    /// (`sodium.jar (D:\)`), so a name designates one item.
     pub name: String,
     pub path: PathBuf,
     /// Size of the file, or total size of the files in the folder.
@@ -47,17 +51,68 @@ pub struct TrashSummary {
     pub bytes: u64,
 }
 
-/// The top-level items of the trash, sorted by name. A missing trash folder
-/// is an empty trash. Walks every folder to add up sizes: call it off the UI
-/// thread.
+/// The top-level items of every trash (the data folder's and those of other
+/// disks), sorted by name. A missing trash folder is an empty trash. Walks
+/// every folder to add up sizes: call it off the UI thread.
 pub fn list_items(data_root: &Path) -> Result<Vec<TrashItem>> {
-    let dir = files::trash_dir(data_root);
-    let read = match fs::read_dir(&dir) {
+    list_with_warnings(data_root).map(|(items, _)| items)
+}
+
+/// [`list_items`], plus the French warnings of what could not be read: a
+/// registered trash of another disk that cannot be listed (rights) is skipped
+/// with a warning instead of failing the whole list, and a damaged registry is
+/// reported. Only the data folder's own trash failing is an error.
+pub fn list_with_warnings(data_root: &Path) -> Result<(Vec<TrashItem>, Vec<String>)> {
+    list_from(data_root, list_one)
+}
+
+fn list_from(
+    data_root: &Path,
+    read: impl Fn(&Path, &mut Vec<TrashItem>) -> Result<()>,
+) -> Result<(Vec<TrashItem>, Vec<String>)> {
+    let mut items = Vec::new();
+    let mut warnings: Vec<String> = files::registry_warning(data_root).into_iter().collect();
+    for (index, dir) in files::trash_dirs(data_root).iter().enumerate() {
+        let mut part = Vec::new();
+        match read(dir, &mut part) {
+            Ok(()) => items.append(&mut part),
+            Err(err) if index > 0 => warnings.push(format!(
+                "La corbeille « {} » n'a pas pu être lue ({err}) : elle est ignorée pour l'instant.",
+                dir.display()
+            )),
+            Err(err) => return Err(err),
+        }
+    }
+    // A name designates one item: later duplicates carry their disk.
+    let mut seen = HashSet::new();
+    for item in &mut items {
+        if !seen.insert(item.name.clone()) {
+            let disk = item
+                .path
+                .parent()
+                .and_then(Path::parent)
+                .map_or_else(String::new, |root| root.display().to_string());
+            let base = format!("{} ({disk})", item.name);
+            let mut name = base.clone();
+            let mut n = 2;
+            while !seen.insert(name.clone()) {
+                name = format!("{base} {n}");
+                n += 1;
+            }
+            item.name = name;
+        }
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((items, warnings))
+}
+
+/// The top-level items of one trash folder, added to `items`.
+fn list_one(dir: &Path, items: &mut Vec<TrashItem>) -> Result<()> {
+    let read = match fs::read_dir(dir) {
         Ok(read) => read,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(CoreError::Io(err)),
     };
-    let mut items = Vec::new();
     for entry in read {
         let entry = entry?;
         let path = entry.path();
@@ -77,8 +132,7 @@ pub fn list_items(data_root: &Path) -> Result<Vec<TrashItem>> {
             is_dir,
         });
     }
-    items.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(items)
+    Ok(())
 }
 
 /// Number of top-level items and their total size. Off the UI thread.
@@ -190,6 +244,9 @@ pub struct EmptyReport {
     pub archives_released: usize,
     /// The journal could not be written (the items have already moved).
     pub journal_error: Option<String>,
+    /// What could not be read while listing (a trash skipped, a damaged
+    /// registry), in French. Filled by [`empty`] and by the host.
+    pub warnings: Vec<String>,
 }
 
 enum Verdict {
@@ -260,14 +317,19 @@ pub struct Preview {
     /// What the bin would take if it had room (full, or filled by the items
     /// before). Never offered for deletion.
     pub no_room: Vec<ItemOutcome>,
+    /// What could not be read while listing, in French.
+    pub warnings: Vec<String>,
 }
 
 /// Decide, item by item and in the order [`empty`] uses, what the bin would
 /// refuse, counting what the bin already holds and what the items before
 /// would take. Sends and deletes nothing. Walks the folders: off the UI thread.
 pub fn preview(data_root: &Path, recycler: &dyn Recycler) -> Result<Preview> {
-    let items = list_items(data_root)?;
-    let mut out = Preview::default();
+    let (items, warnings) = list_with_warnings(data_root)?;
+    let mut out = Preview {
+        warnings,
+        ..Preview::default()
+    };
     let mut going_bytes = 0_u64;
     for item in &items {
         out.total.items += 1;
@@ -298,8 +360,10 @@ pub fn preview(data_root: &Path, recycler: &dyn Recycler) -> Result<Preview> {
 /// Refused while an archive is being verified. The host adds its own checks
 /// (a mod operation, a transfer, the background pass).
 pub fn empty(core: &Core, data_root: &Path, recycler: &dyn Recycler) -> Result<EmptyReport> {
-    let items = list_items(data_root)?;
-    empty_listed(core, recycler, &items)
+    let (items, warnings) = list_with_warnings(data_root)?;
+    let mut report = empty_listed(core, recycler, &items)?;
+    report.warnings = warnings;
+    Ok(report)
 }
 
 /// [`empty`] on items already listed by [`list_items`]. The host lists first
@@ -411,11 +475,13 @@ pub struct DeleteReport {
     pub lost: Vec<ItemOutcome>,
     pub archives_released: usize,
     pub journal_error: Option<String>,
+    /// What could not be read while listing, in French.
+    pub warnings: Vec<String>,
 }
 
-/// Fail unless `path` is a direct child of the trash folder, once symbolic
-/// links, junctions and `..` are resolved. A link that points outside the
-/// trash is therefore never followed.
+/// Fail unless `path` is a direct child of one of the known trash folders
+/// ([`files::trash_dirs`]), once symbolic links, junctions and `..` are
+/// resolved. A link that points outside the trash is therefore never followed.
 fn ensure_inside_trash(data_root: &Path, path: &Path) -> Result<PathBuf> {
     let refuse = || {
         CoreError::Message(format!(
@@ -423,9 +489,12 @@ fn ensure_inside_trash(data_root: &Path, path: &Path) -> Result<PathBuf> {
             path.display()
         ))
     };
-    let trash = fs::canonicalize(files::trash_dir(data_root)).map_err(|_| refuse())?;
     let real = fs::canonicalize(path).map_err(|_| refuse())?;
-    if real.parent() != Some(trash.as_path()) {
+    let inside = files::trash_dirs(data_root)
+        .iter()
+        .filter_map(|dir| fs::canonicalize(dir).ok())
+        .any(|trash| real.parent() == Some(trash.as_path()));
+    if !inside {
         return Err(refuse());
     }
     Ok(real)
@@ -465,8 +534,10 @@ pub fn delete_unrecyclable(
     recycler: &dyn Recycler,
     names: &[String],
 ) -> Result<DeleteReport> {
-    let items = list_items(data_root)?;
-    delete_listed(core, data_root, recycler, &items, names)
+    let (items, warnings) = list_with_warnings(data_root)?;
+    let mut report = delete_listed(core, data_root, recycler, &items, names)?;
+    report.warnings = warnings;
+    Ok(report)
 }
 
 /// [`delete_unrecyclable`] on items already listed by [`list_items`] (the host

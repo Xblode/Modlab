@@ -184,10 +184,17 @@ pub(crate) fn reveal_instance_folder(
     state: State<AppState>,
     loadout_id: i64,
 ) -> Result<(), String> {
-    let core = state.core.lock().map_err(|e| e.to_string())?;
-    let target = crate::paths::install_target_for_loadout(&core, &state.data_root, loadout_id)?
-        .ok_or_else(|| "Ce jeu n’a pas de dossier d’instance dédié.".to_string())?;
-    reveal_path_on_disk(&target.instance_root, false)
+    let (folder, roots) = {
+        let core = state.core.lock().map_err(|e| e.to_string())?;
+        let target = crate::paths::install_target_for_loadout(&core, &state.data_root, loadout_id)?
+            .ok_or_else(|| "Ce jeu n’a pas de dossier d’instance dédié.".to_string())?;
+        let roots = crate::ipc_paths::known_roots(&state.data_root, Some(&core));
+        (target.instance_root, roots)
+    };
+    // The same zone test as `reveal_path`: the instance folder is one of the
+    // known zones, so this accepts it wherever it sits.
+    let bounded = crate::ipc_paths::ensure_under_roots(&folder, &roots)?;
+    reveal_path_on_disk(&bounded, false)
 }
 
 /// Which instance is on screen. A download that starts in the embedded

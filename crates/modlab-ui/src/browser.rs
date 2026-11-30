@@ -122,7 +122,10 @@ pub fn create_parked(app: &AppHandle) -> Result<(), String> {
             // download, it only observes the ones the page starts.
             match event {
                 DownloadEvent::Requested { url, destination } => {
-                    crate::downloads::on_requested(&webview, url.as_str(), destination);
+                    if !crate::downloads::on_requested(&webview, url.as_str(), destination) {
+                        // A move of folders is running: no download starts.
+                        return false;
+                    }
                 }
                 DownloadEvent::Finished { url, path, success } => {
                     crate::downloads::on_finished(&webview, url.as_str(), path, success);

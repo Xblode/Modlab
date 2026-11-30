@@ -38,6 +38,7 @@ import {
   type WebHomepageKind,
 } from "../../../webHomepage";
 import { DesignSystemPage } from "./DesignSystemPage";
+import { DataMoveButton } from "./DataMoveButton";
 import { FreeSpaceRow } from "./FreeSpaceRow";
 import { TrashRow } from "./TrashRow";
 
@@ -872,7 +873,12 @@ export function SettingsPane({
         <SettingsRow
           title="Racine des données"
           desc="Le dossier où ModLab range archives, mods déployés et la base SQLite."
-          control={<code className="muted" style={{ fontSize: 12 }}>{dataRoot ?? "—"}</code>}
+          control={
+            <>
+              <code className="muted" style={{ fontSize: 12 }}>{dataRoot ?? "—"}</code>
+              <DataMoveButton />
+            </>
+          }
         />
         <DownloadsDirRow onUnwired={onUnwired} />
       </SettingsGroup>

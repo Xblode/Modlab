@@ -27,14 +27,14 @@ struct InstallProgress {
 
 /// Decides which samples become events. Owned by one callback, which is its
 /// only caller.
-struct Throttle {
+pub(crate) struct Throttle {
     started: Instant,
     last_at: Cell<Option<Instant>>,
     last_percent: Cell<Option<u8>>,
 }
 
 impl Throttle {
-    fn new(now: Instant) -> Self {
+    pub(crate) fn new(now: Instant) -> Self {
         Self {
             started: now,
             last_at: Cell::new(None),
@@ -44,7 +44,7 @@ impl Throttle {
 
     /// `true` when this sample should be emitted: past the quiet start, the
     /// whole percent went up, and the last event is old enough.
-    fn allow(&self, done: u64, total: u64, now: Instant) -> bool {
+    pub(crate) fn allow(&self, done: u64, total: u64, now: Instant) -> bool {
         if total == 0 || now.saturating_duration_since(self.started) < QUIET_START {
             return false;
         }

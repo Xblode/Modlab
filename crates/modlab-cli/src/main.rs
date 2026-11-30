@@ -4,17 +4,15 @@
 //! drive this as efficiently as a human — see
 //! .bframe/ARCHITECTURE.md.
 //!
-//! Data root: the same resolution as the UI (`modlab_core::resolve_data_root`).
-//! `MODLAB_DATA_ROOT` wins, otherwise `F:\ModLab` when that database or
-//! directory is present, otherwise `.modlab-dev`. Pass `--data-root` to
-//! point at somewhere else.
+//! Data root: required, never guessed. Pass `--data-root <folder>` or set
+//! `MODLAB_DATA_ROOT`. The CLI does not read the folder the desktop app
+//! remembers (`%LOCALAPPDATA%\ModLab\settings.json`). The root is made a
+//! full path before use.
 
 use clap::{Parser, Subcommand};
 use modlab_core::adapter_registry::AdapterRegistry;
 use modlab_core::game_adapter::GameAdapter;
-use modlab_core::{
-    archive, conflicts, loadout, open_at, resolve_data_root, store::Store, transaction,
-};
+use modlab_core::{archive, conflicts, loadout, open_at, store::Store, transaction};
 use modlab_game_minecraft::{instance as mc_instance, MinecraftAdapter};
 use modlab_game_skyrim::{installer, mo2, usvfs, SkyrimAdapter};
 use std::path::PathBuf;
@@ -24,9 +22,9 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(name = "modlab", version, about = "ModLab engine CLI")]
 struct Cli {
-    /// Root directory for the engine's data (db, store). When omitted, the
-    /// shared resolver is used: `MODLAB_DATA_ROOT`, otherwise `F:\ModLab`
-    /// when it is present, otherwise `.modlab-dev`.
+    /// Root directory for the engine's data (db, store). Required unless the
+    /// `MODLAB_DATA_ROOT` environment variable is set: nothing is guessed and
+    /// the folder the desktop app remembers is not read.
     #[arg(long)]
     data_root: Option<PathBuf>,
 
@@ -148,7 +146,12 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let data_root = cli.data_root.unwrap_or_else(resolve_data_root);
+    let data_root = match cli.data_root.filter(|path| !path.as_os_str().is_empty()) {
+        Some(path) => modlab_core::data_root::absolute(&path)?,
+        None => modlab_core::data_root::data_root_from_env()?.ok_or(
+            "aucun dossier de données : passe --data-root <dossier> ou définis MODLAB_DATA_ROOT (la CLI ne devine rien et ne lit pas le réglage de l'application)",
+        )?,
+    };
     let core = open_at(&data_root)?;
     core.log_event("cli.invoked", "{}")?;
 

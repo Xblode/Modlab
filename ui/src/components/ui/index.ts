@@ -17,6 +17,7 @@ export { Switch } from "./atoms/Switch";
 
 export { ConfirmDialog } from "./molecules/ConfirmDialog";
 export { Dialog } from "./molecules/Dialog";
+export { MoveProgress, type MoveProgressValue } from "./molecules/MoveProgress";
 export { Crumbs } from "./molecules/Crumbs";
 export { Chip, type ChipTone } from "./molecules/Chip";
 export {

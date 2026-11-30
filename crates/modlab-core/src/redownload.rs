@@ -178,9 +178,11 @@ pub fn prepare(core: &Core, data_root: &Path, loadout_id: i64, mod_id: i64) -> R
 /// archive.
 fn restorable(data_root: &Path, archive: &archives::Archive) -> Option<PathBuf> {
     let from = archive.trashed_to.clone()?;
-    let trash = archives::path_key(&files::trash_dir(data_root));
-    let inside =
-        archives::path_key(&from).starts_with(&format!("{}/", trash.trim_end_matches('/')));
+    let from_key = archives::path_key(&from);
+    let inside = files::trash_dirs(data_root).iter().any(|dir| {
+        let trash = archives::path_key(dir);
+        from_key.starts_with(&format!("{}/", trash.trim_end_matches('/')))
+    });
     if !inside || !from.is_file() {
         return None;
     }
