@@ -405,11 +405,82 @@ pub(crate) async fn test_launch_minecraft(
         .map_err(|_| "Le test de lancement s'est arrêté avant d'avoir démarré.".to_string())?
 }
 
-struct PreparedMinecraft {
+/// Put the instance folder in line with the branch (`branch_sync`), for
+/// Jouer and the launch test. Any file that cannot be changed stops the
+/// launch with a message that names it. The caller holds the database lock.
+fn sync_files_before_launch(core: &Core, state: &AppState, loadout_id: i64) -> Result<(), String> {
+    let report =
+        modlab_core::branch_sync::sync_branch_files(core, registry(), &state.data_root, loadout_id)
+            .map_err(|e| e.to_string())?;
+    if report.is_clean() {
+        return Ok(());
+    }
+    Err(format!(
+        "Lancement annulé : {} ne peut pas être remis en ordre pour cette branche. \
+         Ferme ce qui utilise ces fichiers (une autre fenêtre du jeu, l'explorateur, \
+         un antivirus), puis relance.",
+        failed_files(&report)
+    ))
+}
+
+/// « X » (reason), « Y » (reason): what a sync could not do, for a message.
+fn failed_files(report: &modlab_core::branch_sync::BranchSync) -> String {
+    report
+        .failed
+        .iter()
+        .map(|f| format!("« {} » ({})", f.name, f.reason))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Branch change: make the instance folder show the branch now chosen
+/// (`branch_sync`). Returns a French message to display, or `None` when all
+/// went well. Never an error for a file that resists: the branch is changed
+/// anyway and the next launch tries again (and stops, if it still fails).
+/// While a Minecraft game runs nothing is touched (its jars are held open):
+/// the change is applied at the next launch.
+#[tauri::command]
+pub(crate) fn sync_branch_files(
+    state: State<AppState>,
+    loadout_id: i64,
+) -> Result<Option<String>, String> {
+    run_sync_branch_files(&state, loadout_id)
+}
+
+pub(crate) fn run_sync_branch_files(
+    state: &AppState,
+    loadout_id: i64,
+) -> Result<Option<String>, String> {
+    let core = state.core.lock().map_err(|e| e.to_string())?;
+    if crate::commands::mods::minecraft_session_on(&core, state, loadout_id)? {
+        return Ok(Some(
+            "Une partie est en cours : les fichiers de cette branche seront mis en ordre \
+             au prochain lancement."
+                .to_string(),
+        ));
+    }
+    let report = modlab_core::branch_sync::sync_branch_files(
+        &core,
+        registry(),
+        &state.data_root,
+        loadout_id,
+    )
+    .map_err(|e| e.to_string())?;
+    if report.is_clean() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "Les fichiers de cette branche ne sont pas tous en ordre : {}. \
+         Ils seront remis en ordre au prochain lancement, une fois libérés.",
+        failed_files(&report)
+    )))
+}
+
+pub(crate) struct PreparedMinecraft {
     cmd: modlab_game_minecraft::launch::LaunchCommand,
 }
 
-fn prepare_minecraft_launch(
+pub(crate) fn prepare_minecraft_launch(
     state: &AppState,
     loadout_id: i64,
     player_name: &str,
@@ -424,6 +495,8 @@ fn prepare_minecraft_launch(
         if branch.game_id != "minecraft" {
             return Err("Cette branche n’est pas une instance Minecraft.".to_string());
         }
+        // The folder shows the branch being launched, before anything else.
+        sync_files_before_launch(&core, state, loadout_id)?;
         let loader = branch
             .mc_loader
             .clone()

@@ -1,9 +1,14 @@
 //! Install a downloaded Minecraft file into an instance folder.
 //!
-//! A `.jar` is copied as-is into `mods/`. A `.zip` is only extracted so it
-//! can be classified: jars at the root or in `mods/` are copied into `mods/`,
-//! a resource pack (`pack.mcmeta`) or a shader pack (`shaders/`) is copied
-//! as the original archive. Nothing here looks for a `Data/` folder.
+//! A `.jar` is placed as-is into `mods/`. A `.zip` is classified from its list
+//! of file names: a resource pack (`pack.mcmeta`) or a shader pack (`shaders/`)
+//! is placed as the original zip, never extracted. Only a zip of jars is
+//! extracted (into `staging/`), and its jars are moved into `mods/`.
+//!
+//! Whatever comes straight from the managed archive (a `.jar`, a pack zip) is a
+//! hard link to it, or a copy when the instance sits on another disk. The
+//! record `placed/mod-N.txt` lists only files inside the instance folder.
+//! Nothing here looks for a `Data/` folder.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,13 +19,18 @@ use modlab_core::game_adapter::{
 use modlab_core::install::InstallAdjustments;
 use modlab_core::progress::Tally;
 
-use crate::instance::{self, read_jar};
+use crate::instance::{self, read_jar, Placement};
 
 const REFUSAL: &str = "Cette archive ne contient ni mod (.jar à la racine ou dans mods/), \
      ni resource pack (pack.mcmeta), ni shader pack (dossier shaders).";
 
 const BAD_FORMAT: &str = "Minecraft n'installe pas ce format. Attendu : un .jar, ou un .zip \
      qui contient des .jar, un resource pack ou un shader pack.";
+
+/// Most file names read from a zip to tell a pack from jars (a texture pack
+/// easily holds tens of thousands of files). A longer zip is extracted and
+/// classified from the folder, as a zip of jars is.
+const PACK_LISTING_CAP: usize = 200_000;
 
 enum PackKind {
     Jars(Vec<PathBuf>),
@@ -59,6 +69,32 @@ pub fn stage(
             archive.to_path_buf(),
             Some(BAD_FORMAT.to_string()),
         ));
+    }
+
+    // A pack is read from the zip listing and kept as the zip: no extraction.
+    let (names, truncated) =
+        modlab_core::archive::list_entry_names_up_to(archive, PACK_LISTING_CAP);
+    if !truncated {
+        let shape = match classify_names(&names) {
+            Ok(Classified {
+                kind: PackKind::ResourcePack,
+                ..
+            }) => Some("resource-pack"),
+            Ok(Classified {
+                kind: PackKind::ShaderPack,
+                ..
+            }) => Some("shader-pack"),
+            _ => None,
+        };
+        if let Some(shape) = shape {
+            return Ok(staged(
+                source.name,
+                shape,
+                archive.to_path_buf(),
+                archive.to_path_buf(),
+                None,
+            ));
+        }
     }
 
     let staged_dir = data_root.join("staging").join(mod_id.to_string());
@@ -139,7 +175,21 @@ pub fn prepare(job: &PrepareInstall<'_>) -> Result<PreparedMod, String> {
         return place_many(job, &[job.content_root.to_path_buf()], mods);
     }
 
-    match classify_tree(job.content_root)? {
+    let from_zip = job.content_root.is_file();
+    let kind = if from_zip {
+        // A pack kept as its zip (see `stage`): read its names again.
+        let (names, truncated) =
+            modlab_core::archive::list_entry_names_up_to(job.content_root, PACK_LISTING_CAP);
+        if truncated {
+            return Err(REFUSAL.to_string());
+        }
+        classify_names(&names)?.kind
+    } else {
+        classify_tree(job.content_root)?
+    };
+    match kind {
+        // A zip of jars is extracted by `stage`: its content root is a folder.
+        PackKind::Jars(_) if from_zip => Err(REFUSAL.to_string()),
         PackKind::Jars(jars) => place_many(job, &jars, mods),
         PackKind::ResourcePack => place_many(job, &[job.archive_path.to_path_buf()], packs),
         PackKind::ShaderPack => place_many(job, &[job.archive_path.to_path_buf()], shaders),
@@ -162,7 +212,15 @@ fn place_many(
     let tally = Tally::new(total, job.progress);
     let mut placed = Vec::new();
     for source in sources {
-        match instance::place_file_with_progress(job.data_root, source, dest_dir, &mut |n| {
+        // Only a file ModLab extracted into this mod's staging folder is moved;
+        // anything else (the managed archive, under any spelling of its path)
+        // is linked, never moved out of `downloads/`.
+        let how = if is_in_staging(job.data_root, job.mod_id, source) {
+            Placement::Move
+        } else {
+            Placement::Link
+        };
+        match instance::place_file_with_progress(job.data_root, source, dest_dir, how, &mut |n| {
             tally.add(n);
         }) {
             Ok(dest) => placed.push(dest),
@@ -174,7 +232,11 @@ fn place_many(
     }
     tally.finish();
     let primary = placed[0].clone();
-    match write_record(job.data_root, job.mod_id, &placed) {
+    let record = match job.instance_root {
+        Some(root) => write_record(job.data_root, root, job.mod_id, &placed),
+        None => Err("Cette instance Minecraft n'a pas de dossier.".to_string()),
+    };
+    match record {
         Ok(record) => placed.push(record),
         Err(err) => {
             trash_all(job.data_root, &placed);
@@ -186,6 +248,17 @@ fn place_many(
         placed,
         adjustments: adjustments_for(&sources[0]),
     })
+}
+
+/// True when `path`, resolved, sits under `staging/<mod_id>/`.
+fn is_in_staging(data_root: &Path, mod_id: i64, path: &Path) -> bool {
+    match (
+        fs::canonicalize(path),
+        fs::canonicalize(modlab_core::install_flow::staging_dir(data_root, mod_id)),
+    ) {
+        (Ok(path), Ok(staging)) => path.starts_with(staging),
+        _ => false,
+    }
 }
 
 fn adjustments_for(path: &Path) -> InstallAdjustments {
@@ -220,7 +293,9 @@ pub fn retract(data_root: &Path, mod_id: i64, source: &Path) -> Option<Vec<PathB
     let mut paths: Vec<PathBuf> = Vec::new();
     for recorded in read_record(data_root, mod_id) {
         if let Some(found) = instance::existing_file(&recorded) {
-            add(&mut paths, found);
+            if !is_symlink(&found) {
+                add(&mut paths, found);
+            }
         }
     }
     if paths.is_empty() {
@@ -245,11 +320,31 @@ pub fn retract(data_root: &Path, mod_id: i64, source: &Path) -> Option<Vec<PathB
     }
 }
 
+/// The files the record `placed/mod-N.txt` names (as written: the enabled
+/// names), for Activer/Désactiver to switch each of them. Same safety filter
+/// as [`retract`]: nothing outside `mods/`, `resourcepacks/`, `shaderpacks/`.
+pub(crate) fn recorded_files(data_root: &Path, mod_id: i64) -> Vec<PathBuf> {
+    read_record(data_root, mod_id)
+}
+
 fn record_path(data_root: &Path, mod_id: i64) -> PathBuf {
     data_root.join("placed").join(format!("mod-{mod_id}.txt"))
 }
 
-fn write_record(data_root: &Path, mod_id: i64, files: &[PathBuf]) -> Result<PathBuf, String> {
+/// Write the record. Refuses (and writes nothing) when a file is not inside
+/// the instance folder: the record is what Désinstaller sends to the trash.
+fn write_record(
+    data_root: &Path,
+    instance_root: &Path,
+    mod_id: i64,
+    files: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if let Some(outside) = files.iter().find(|file| !is_inside(instance_root, file)) {
+        return Err(format!(
+            "{} n'est pas dans le dossier de l'instance : installation refusée.",
+            outside.display()
+        ));
+    }
     let path = record_path(data_root, mod_id);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -263,15 +358,86 @@ fn write_record(data_root: &Path, mod_id: i64, files: &[PathBuf]) -> Result<Path
     Ok(path)
 }
 
+/// The paths of the record that can be a placed file. A line that climbs
+/// (`..`), is relative, is a link, sits under `downloads/` (the managed
+/// archives), is not directly in `mods/`, `resourcepacks/` or `shaderpacks/`,
+/// or whose folder is not an instance folder (the layout ModLab creates: every
+/// folder of [`INSTANCE_LAYOUT`] is there) is ignored: a damaged or forged
+/// record cannot send anything else to the trash. The instance may sit
+/// anywhere (its own chosen folder), so the check is on the folder's shape.
 fn read_record(data_root: &Path, mod_id: i64) -> Vec<PathBuf> {
     let Ok(text) = fs::read_to_string(record_path(data_root, mod_id)) else {
         return Vec::new();
     };
+    let downloads = data_root.join("downloads");
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(PathBuf::from)
+        .filter(|path| is_instance_file_path(&downloads, path))
         .collect()
+}
+
+fn has_dot_segment(path: &Path) -> bool {
+    path.components().any(|part| {
+        matches!(
+            part,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    })
+}
+
+/// The folders ModLab creates in every Minecraft instance folder.
+const INSTANCE_LAYOUT: &[&str] = &["mods", "config", "resourcepacks", "shaderpacks", "saves"];
+
+fn is_instance_file_path(downloads: &Path, path: &Path) -> bool {
+    if !path.is_absolute() || has_dot_segment(path) || path.starts_with(downloads) {
+        return false;
+    }
+    if is_symlink(path) {
+        return false;
+    }
+    let Some(folder) = path.parent() else {
+        return false;
+    };
+    let in_layout = folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            ["mods", "resourcepacks", "shaderpacks"]
+                .iter()
+                .any(|dir| name.eq_ignore_ascii_case(dir))
+        });
+    let Some(root) = folder.parent() else {
+        return false;
+    };
+    if !in_layout || !INSTANCE_LAYOUT.iter().all(|dir| root.join(dir).is_dir()) {
+        return false;
+    }
+    // A linked folder must not lead into the downloads folder either.
+    match (fs::canonicalize(folder), fs::canonicalize(downloads)) {
+        (Ok(folder), Ok(downloads)) => !folder.starts_with(downloads),
+        _ => true,
+    }
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// True when `path` is a non-link absolute path under `root`, with no `..`,
+/// and its folder, once resolved, is still under the resolved `root`.
+fn is_inside(root: &Path, path: &Path) -> bool {
+    if !path.is_absolute() || has_dot_segment(path) || !path.starts_with(root) || is_symlink(path) {
+        return false;
+    }
+    match (
+        path.parent().and_then(|p| fs::canonicalize(p).ok()),
+        fs::canonicalize(root),
+    ) {
+        (Some(parent), Ok(root)) => parent.starts_with(root),
+        _ => false,
+    }
 }
 
 fn trash_all(data_root: &Path, paths: &[PathBuf]) {
@@ -1057,7 +1223,13 @@ mod tests {
         fs::create_dir_all(&mods).unwrap();
         let jar = mods.join("sodium.jar");
         fs::write(&jar, b"jar").unwrap();
-        let record = write_record(data.path(), 7, std::slice::from_ref(&jar)).unwrap();
+        let record = write_record(
+            data.path(),
+            mods.parent().unwrap(),
+            7,
+            std::slice::from_ref(&jar),
+        )
+        .unwrap();
         let disabled = mods.join("sodium.jar.disabled");
         fs::rename(&jar, &disabled).unwrap();
 
@@ -1076,10 +1248,17 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mods = data.path().join("instances").join("minecraft").join("mods");
         fs::create_dir_all(&mods).unwrap();
+        make_layout(mods.parent().unwrap());
         let (a, b) = (mods.join("a.jar"), mods.join("b.jar"));
         fs::write(&a, b"a").unwrap();
         fs::write(mods.join("b.jar.disabled"), b"b").unwrap();
-        let record = write_record(data.path(), 8, &[a.clone(), b.clone()]).unwrap();
+        let record = write_record(
+            data.path(),
+            mods.parent().unwrap(),
+            8,
+            &[a.clone(), b.clone()],
+        )
+        .unwrap();
 
         let listed = retract(data.path(), 8, &a).unwrap();
 
@@ -1173,5 +1352,739 @@ mod tests {
         fs::rename(&jar, &disabled).unwrap();
         assert_eq!(retract(data.path(), 5, &disabled), Some(vec![disabled]));
         assert_eq!(retract(data.path(), 5, &note), None);
+    }
+
+    // ---- Characterization for lot C3 (Minecraft files in the instance).
+    // They pin what the code does TODAY. A test that names `current_behavior`
+    // or says `C3 will change this` is expected to be rewritten by the lot.
+
+    /// One instance on disk, one branch, ready to place files.
+    struct Fixture {
+        data: tempfile::TempDir,
+        core: Core,
+        loadout_id: i64,
+        root: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let data = tempfile::tempdir().unwrap();
+        let core = Core::open_in_memory().unwrap();
+        let created = loadout::create(&core, "minecraft", "decube").unwrap();
+        let root = modlab_core::instance_root::ensure_instance_root(
+            &core,
+            data.path(),
+            created.instance_id,
+            crate::MinecraftAdapter.instance_root_policy(),
+        )
+        .unwrap()
+        .unwrap();
+        fs::create_dir_all(data.path().join("downloads")).unwrap();
+        Fixture {
+            data,
+            core,
+            loadout_id: created.id,
+            root,
+        }
+    }
+
+    impl Fixture {
+        fn download(&self, name: &str) -> PathBuf {
+            self.data.path().join("downloads").join(name)
+        }
+
+        /// Stage then prepare, like the Core does for an archived row.
+        fn place(&self, mod_id: i64, archive: &Path) -> Result<PreparedMod, String> {
+            let adapter = crate::MinecraftAdapter;
+            let staged = adapter.stage_archive(
+                self.data.path(),
+                mod_id,
+                &ArchiveSource {
+                    name: "Mod",
+                    archive_path: archive,
+                    progress: None,
+                },
+            )?;
+            assert!(staged.refusal.is_none(), "{:?}", staged.refusal);
+            adapter.prepare_install(&PrepareInstall {
+                data_root: self.data.path(),
+                mod_id,
+                name: "Mod",
+                archive_path: archive,
+                content_root: &staged.content_root,
+                dest: &self.data.path().join("mods").join(mod_id.to_string()),
+                instance_root: Some(&self.root),
+                mods_dir: Some(&self.root.join("mods")),
+                resource_packs: Some(&self.root.join("resourcepacks")),
+                shader_packs: Some(&self.root.join("shaderpacks")),
+                picked: &[],
+                game_version: None,
+                branch_file: &modlab_core::game_adapter::BranchFileState::missing,
+                progress: None,
+            })
+        }
+
+        fn record(&self, mod_id: i64) -> PathBuf {
+            self.data
+                .path()
+                .join("placed")
+                .join(format!("mod-{mod_id}.txt"))
+        }
+    }
+
+    fn files_of(prepared: PreparedMod) -> (PathBuf, Vec<PathBuf>) {
+        let PreparedMod::Files {
+            primary, placed, ..
+        } = prepared
+        else {
+            panic!("a Minecraft file is a file drop-in");
+        };
+        (primary, placed)
+    }
+
+    /// C3a: the jar in the instance is a hard link to the download (same file
+    /// on disk, no second copy of the space). Nothing is left behind.
+    #[test]
+    fn a_placed_jar_is_a_hard_link_to_the_download() {
+        let fx = fixture();
+        let jar = fx.download("sodium.jar");
+        fs::write(&jar, b"original").unwrap();
+        let mod_id = archived(&fx.core, fx.loadout_id, &jar);
+
+        let (primary, _) = files_of(fx.place(mod_id, &jar).unwrap());
+
+        assert_eq!(primary, fx.root.join("mods").join("sodium.jar"));
+        assert_eq!(fs::read(&primary).unwrap(), b"original");
+        assert!(same_file(&jar, &primary), "one file, two names");
+        // Same bytes behind both names: a write through one shows in the other
+        // (the accepted risk of the decision of 2026-11-30).
+        fs::write(&primary, b"rewritten in the instance").unwrap();
+        assert_eq!(fs::read(&jar).unwrap(), b"rewritten in the instance");
+        let leftovers: Vec<_> = fs::read_dir(fx.root.join("mods"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["sodium.jar".to_string()]);
+    }
+
+    /// Two names of one file: the bytes written through one are read through
+    /// the other, and a rename of one leaves the other in place.
+    fn same_file(a: &Path, b: &Path) -> bool {
+        let marker = b"same-file-probe";
+        let before = fs::read(a).unwrap();
+        let probe = fs::OpenOptions::new().append(true).open(a);
+        let Ok(mut probe) = probe else { return false };
+        probe.write_all(marker).unwrap();
+        drop(probe);
+        let shows = fs::read(b).unwrap().ends_with(marker);
+        fs::write(a, before).unwrap();
+        shows
+    }
+
+    /// C3a: a copy placement (the fallback when a link is impossible, e.g.
+    /// another disk) leaves an independent file.
+    #[test]
+    fn a_copy_placement_is_an_independent_file() {
+        let fx = fixture();
+        let jar = fx.download("lithium.jar");
+        fs::write(&jar, b"original").unwrap();
+        let mods = fx.root.join("mods");
+
+        let placed = instance::place_file_with_progress(
+            fx.data.path(),
+            &jar,
+            &mods,
+            Placement::Copy,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert!(!same_file(&jar, &placed));
+        fs::write(&placed, b"changed").unwrap();
+        assert_eq!(fs::read(&jar).unwrap(), b"original");
+    }
+
+    /// C3a: a link onto a name that is already taken is refused, and neither
+    /// the existing file nor the download is touched.
+    #[test]
+    fn a_link_into_an_existing_name_is_refused_and_leaves_both_untouched() {
+        let fx = fixture();
+        let jar = fx.download("a.jar");
+        fs::write(&jar, b"download").unwrap();
+        let mods = fx.root.join("mods");
+        fs::write(mods.join("a.jar"), b"already there").unwrap();
+
+        let err = instance::place_file_with_progress(
+            fx.data.path(),
+            &jar,
+            &mods,
+            Placement::Link,
+            &mut |_| {},
+        )
+        .unwrap_err();
+
+        assert!(err.contains("déjà installé"), "{err}");
+        assert_eq!(fs::read(mods.join("a.jar")).unwrap(), b"already there");
+        assert_eq!(fs::read(&jar).unwrap(), b"download");
+    }
+
+    /// C3a: a pack is no longer extracted. The instance gets the ORIGINAL zip
+    /// as a hard link, and `staging/` is never created.
+    #[test]
+    fn a_pack_is_linked_as_the_original_zip_and_never_extracted() {
+        let fx = fixture();
+        let zip_path = fx.download("faithful.zip");
+        write_zip(&zip_path, &[("pack.mcmeta", "{}"), ("assets/x.png", "png")]);
+        let mod_id = archived(&fx.core, fx.loadout_id, &zip_path);
+
+        let (primary, placed) = files_of(fx.place(mod_id, &zip_path).unwrap());
+
+        assert_eq!(primary, fx.root.join("resourcepacks").join("faithful.zip"));
+        assert_eq!(
+            fs::read(&primary).unwrap(),
+            fs::read(&zip_path).unwrap(),
+            "the original archive, byte for byte"
+        );
+        assert!(same_file(&zip_path, &primary), "a link, not a copy");
+        assert!(
+            !fx.data.path().join("staging").exists(),
+            "a pack is not extracted"
+        );
+        assert!(
+            !fx.root.join("resourcepacks").join("pack.mcmeta").exists(),
+            "the extracted tree is never placed"
+        );
+        assert_eq!(placed, vec![primary, fx.record(mod_id)]);
+    }
+
+    /// C3a: a shader pack takes the same road into `shaderpacks/`.
+    #[test]
+    fn a_shader_pack_is_linked_into_shaderpacks_without_staging() {
+        let fx = fixture();
+        let zip_path = fx.download("complementary.zip");
+        write_zip(&zip_path, &[("shaders/final.fsh", "void main(){}")]);
+        let mod_id = archived(&fx.core, fx.loadout_id, &zip_path);
+
+        let (primary, _) = files_of(fx.place(mod_id, &zip_path).unwrap());
+
+        assert_eq!(
+            primary,
+            fx.root.join("shaderpacks").join("complementary.zip")
+        );
+        assert!(same_file(&zip_path, &primary));
+        assert!(!fx.data.path().join("staging").exists());
+    }
+
+    /// C3a: the jars of a multi-jar zip are extracted to staging, then MOVED
+    /// into `mods/` (no archive jar to link). The zip itself is untouched.
+    #[test]
+    fn the_jars_of_a_zip_are_moved_out_of_staging_into_mods() {
+        let fx = fixture();
+        let zip_path = fx.download("two.zip");
+        write_zip(&zip_path, &[("a.jar", "jar-a"), ("b.jar", "jar-b")]);
+        let zip_before = fs::read(&zip_path).unwrap();
+        let mod_id = archived(&fx.core, fx.loadout_id, &zip_path);
+
+        let (primary, _) = files_of(fx.place(mod_id, &zip_path).unwrap());
+
+        assert_eq!(primary, fx.root.join("mods").join("a.jar"));
+        assert_eq!(fs::read(&primary).unwrap(), b"jar-a");
+        let staging = fx.data.path().join("staging").join(mod_id.to_string());
+        assert!(!staging.join("a.jar").exists(), "moved, not copied");
+        assert!(!staging.join("b.jar").exists());
+        assert_eq!(fs::read(&zip_path).unwrap(), zip_before);
+    }
+
+    /// The `placed/` registry: `placed/mod-<id>.txt` lists one absolute path
+    /// per line, the placed files only (not the record itself), all inside the
+    /// instance folder; the prepared result carries the record path last.
+    #[test]
+    fn the_placed_record_lists_each_placed_file_one_per_line() {
+        let fx = fixture();
+        let zip_path = fx.download("two.zip");
+        write_zip(&zip_path, &[("b.jar", "jar-b"), ("mods/a.jar", "jar-a")]);
+        let mod_id = archived(&fx.core, fx.loadout_id, &zip_path);
+
+        let (primary, placed) = files_of(fx.place(mod_id, &zip_path).unwrap());
+
+        let mods = fx.root.join("mods");
+        let record = fx.record(mod_id);
+        // Sorted by the entry path inside the zip: `b.jar` < `mods/a.jar`.
+        assert_eq!(primary, mods.join("b.jar"));
+        assert_eq!(
+            placed,
+            vec![mods.join("b.jar"), mods.join("a.jar"), record.clone()]
+        );
+        let body = fs::read_to_string(&record).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                mods.join("b.jar").display().to_string(),
+                mods.join("a.jar").display().to_string()
+            ]
+        );
+        assert!(!body.ends_with('\n'), "no trailing newline");
+        assert!(lines
+            .iter()
+            .all(|line| is_inside(&fx.root, Path::new(line))));
+    }
+
+    /// C3a: the record refuses a file that is not inside the instance folder,
+    /// and writes nothing.
+    #[test]
+    fn the_record_refuses_a_path_outside_the_instance_folder() {
+        let fx = fixture();
+        let outside = fx.download("x.jar");
+        fs::write(&outside, b"x").unwrap();
+        let climbing = fx.root.join("mods").join("..").join("..").join("x.jar");
+        let inside = fx.root.join("mods").join("ok.jar");
+        fs::write(&inside, b"x").unwrap();
+
+        for bad in [
+            &outside,
+            &climbing,
+            &fx.root.join("nope").join("..").join("a.jar"),
+        ] {
+            let err =
+                write_record(fx.data.path(), &fx.root, 1, std::slice::from_ref(bad)).unwrap_err();
+            assert!(err.contains("dossier de l'instance"), "{err}");
+        }
+        // One bad line among good ones refuses the whole record.
+        assert!(write_record(fx.data.path(), &fx.root, 1, &[inside.clone(), outside]).is_err());
+        assert!(!fx.record(1).exists(), "nothing written");
+        assert!(write_record(fx.data.path(), &fx.root, 1, &[inside]).is_ok());
+    }
+
+    /// C3a: reading a record ignores a line that leaves the instance layout:
+    /// the managed archive, a `..` path, a relative path, a file elsewhere.
+    /// Désinstaller can therefore never list the archive.
+    #[test]
+    fn a_forged_record_never_lists_the_archive_or_a_path_outside_the_instance() {
+        let fx = fixture();
+        let archive = fx.download("sodium.jar");
+        fs::write(&archive, b"archive").unwrap();
+        let good = fx.root.join("mods").join("good.jar");
+        fs::write(&good, b"x").unwrap();
+        let elsewhere = fx.data.path().join("notes").join("mods").join("n.jar");
+        fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        fs::write(&elsewhere, b"x").unwrap();
+        let climbing = fx
+            .root
+            .join("mods")
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("downloads")
+            .join("sodium.jar");
+        let body = [
+            archive.display().to_string(),
+            climbing.display().to_string(),
+            "mods/relative.jar".to_string(),
+            elsewhere.display().to_string(),
+            good.display().to_string(),
+        ]
+        .join(
+            "
+",
+        );
+        fs::create_dir_all(fx.record(2).parent().unwrap()).unwrap();
+        fs::write(fx.record(2), body).unwrap();
+
+        let listed = retract(fx.data.path(), 2, Path::new("none.jar")).unwrap();
+
+        assert_eq!(listed, vec![good, fx.record(2)]);
+        assert_eq!(fs::read(&archive).unwrap(), b"archive");
+    }
+
+    /// When the second file of a multi-jar archive cannot be placed (same
+    /// name already in `mods/`), the first one is sent to the internal trash
+    /// and no record is written. The existing file is untouched, and so is
+    /// the archive.
+    #[test]
+    fn a_collision_on_the_second_jar_trashes_the_first_and_writes_no_record() {
+        let fx = fixture();
+        let mods = fx.root.join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(mods.join("b.jar"), b"already there").unwrap();
+        let zip_path = fx.download("two.zip");
+        write_zip(&zip_path, &[("a.jar", "jar-a"), ("b.jar", "jar-b")]);
+        let mod_id = archived(&fx.core, fx.loadout_id, &zip_path);
+
+        let Err(err) = fx.place(mod_id, &zip_path) else {
+            panic!("the second jar collides");
+        };
+
+        assert!(err.contains("déjà installé"), "{err}");
+        assert!(!mods.join("a.jar").exists(), "the first jar left mods/");
+        assert_eq!(fs::read(mods.join("b.jar")).unwrap(), b"already there");
+        let trash = modlab_core::files::trash_dir(fx.data.path());
+        let trashed: Vec<_> = fs::read_dir(&trash)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            trashed.iter().any(|name| name.ends_with("a.jar")),
+            "{trashed:?}"
+        );
+        assert!(!fx.record(mod_id).exists());
+    }
+
+    /// The folders of a Minecraft instance folder, as ModLab creates them.
+    fn make_layout(root: &Path) {
+        for dir in INSTANCE_LAYOUT {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+    }
+
+    /// C3a review: the archive reached through another spelling of its path
+    /// (`..`) is linked, never moved out of `downloads/`.
+    #[test]
+    fn an_archive_named_by_another_spelling_is_linked_not_moved() {
+        let fx = fixture();
+        let jar = fx.download("sodium.jar");
+        fs::write(&jar, b"archive").unwrap();
+        let mod_id = archived(&fx.core, fx.loadout_id, &jar);
+        let other_spelling = fx
+            .data
+            .path()
+            .join("downloads")
+            .join("..")
+            .join("downloads")
+            .join("sodium.jar");
+        let result = crate::MinecraftAdapter
+            .prepare_install(&PrepareInstall {
+                data_root: fx.data.path(),
+                mod_id,
+                name: "Mod",
+                archive_path: &jar,
+                content_root: &other_spelling,
+                dest: &fx.data.path().join("mods").join(mod_id.to_string()),
+                instance_root: Some(&fx.root),
+                mods_dir: Some(&fx.root.join("mods")),
+                resource_packs: Some(&fx.root.join("resourcepacks")),
+                shader_packs: Some(&fx.root.join("shaderpacks")),
+                picked: &[],
+                game_version: None,
+                branch_file: &modlab_core::game_adapter::BranchFileState::missing,
+                progress: None,
+            })
+            .unwrap();
+        let (primary, _) = files_of(result);
+
+        assert!(jar.is_file(), "the archive stayed in downloads/");
+        assert_eq!(fs::read(&jar).unwrap(), b"archive");
+        assert!(same_file(&jar, &primary), "linked");
+    }
+
+    /// C3a review: an instance whose folder is NOT under the data folder
+    /// (chosen by the user) keeps its record: a pack and a multi-jar mod are
+    /// both listed by Désinstaller.
+    #[test]
+    fn an_instance_outside_the_data_folder_is_retracted_through_its_record() {
+        let mut fx = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let root = outside.path().join("my-instance");
+        make_layout(&root);
+        fx.root = root.clone();
+
+        let pack = fx.download("faithful.zip");
+        write_zip(&pack, &[("pack.mcmeta", "{}")]);
+        let pack_id = archived(&fx.core, fx.loadout_id, &pack);
+        let (pack_file, _) = files_of(fx.place(pack_id, &pack).unwrap());
+        let zip_path = fx.download("two.zip");
+        write_zip(&zip_path, &[("a.jar", "a"), ("b.jar", "b")]);
+        let jars_id = archived(&fx.core, fx.loadout_id, &zip_path);
+        let (jar_a, _) = files_of(fx.place(jars_id, &zip_path).unwrap());
+
+        let listed = retract(fx.data.path(), pack_id, Path::new("none.zip")).unwrap();
+        assert_eq!(listed, vec![pack_file, fx.record(pack_id)]);
+        let listed = retract(fx.data.path(), jars_id, &jar_a).unwrap();
+        assert_eq!(
+            listed,
+            vec![
+                root.join("mods").join("a.jar"),
+                root.join("mods").join("b.jar"),
+                fx.record(jars_id)
+            ]
+        );
+    }
+
+    /// C3a review: a failed copy leaves no temporary file in `mods/`, and the
+    /// temporary name is not loadable (no `.jar` ending).
+    #[test]
+    fn a_failed_copy_leaves_no_temporary_file_behind() {
+        let fx = fixture();
+        let jar = fx.download("x.jar");
+        fs::write(&jar, b"bytes").unwrap();
+        let mods = fx.root.join("mods");
+        let dest = mods.join("x.jar");
+        // The destination appears as a folder mid-copy: the final rename fails.
+        let err = instance::place_file_with_progress(
+            fx.data.path(),
+            &jar,
+            &mods,
+            Placement::Copy,
+            &mut |_| fs::create_dir_all(&dest).unwrap(),
+        )
+        .unwrap_err();
+
+        assert!(!err.is_empty());
+        let names: Vec<String> = fs::read_dir(&mods)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["x.jar".to_string()], "only the folder we made");
+        assert_eq!(fs::read(&jar).unwrap(), b"bytes");
+    }
+
+    /// C3a review: a disabled jar holds its name too.
+    #[test]
+    fn a_disabled_jar_of_the_same_name_blocks_the_placement() {
+        let fx = fixture();
+        let jar = fx.download("x.jar");
+        fs::write(&jar, b"new").unwrap();
+        let mods = fx.root.join("mods");
+        fs::write(mods.join("x.jar.disabled"), b"old").unwrap();
+
+        let err = instance::place_file_with_progress(
+            fx.data.path(),
+            &jar,
+            &mods,
+            Placement::Link,
+            &mut |_| {},
+        )
+        .unwrap_err();
+
+        assert!(err.contains("déjà installé"), "{err}");
+        assert!(!mods.join("x.jar").exists());
+    }
+
+    fn registry() -> modlab_core::adapter_registry::AdapterRegistry {
+        modlab_core::adapter_registry::AdapterRegistry::new(vec![&crate::MinecraftAdapter])
+    }
+
+    /// A mod installed from a zip of two jars, committed on the row: the row
+    /// points at `a.jar`, the record `placed/mod-N.txt` names both.
+    fn install_two_jars(fx: &Fixture) -> i64 {
+        let zip_path = fx.download("two.zip");
+        write_zip(&zip_path, &[("a.jar", "jar-a"), ("b.jar", "jar-b")]);
+        let mod_id = archived(&fx.core, fx.loadout_id, &zip_path);
+        let PreparedMod::Files {
+            primary,
+            adjustments,
+            ..
+        } = fx.place(mod_id, &zip_path).unwrap()
+        else {
+            panic!("jars are files");
+        };
+        modlab_core::install::commit_placed_path(
+            &fx.core,
+            fx.loadout_id,
+            mod_id,
+            &primary,
+            adjustments,
+        )
+        .unwrap();
+        mod_id
+    }
+
+    fn set_enabled(fx: &Fixture, mod_id: i64, enabled: bool) -> modlab_core::Result<bool> {
+        modlab_core::mod_lifecycle::set_enabled(
+            &fx.core,
+            &registry(),
+            fx.data.path(),
+            fx.loadout_id,
+            mod_id,
+            enabled,
+        )
+    }
+
+    /// C3b: Désactiver / Activer on a mod installed from several jars renames
+    /// every jar the record names, not only the one the row points at. The
+    /// record is not touched by the renames.
+    #[test]
+    fn disabling_and_enabling_a_multi_jar_mod_renames_every_jar() {
+        let fx = fixture();
+        let mod_id = install_two_jars(&fx);
+        let mods = fx.root.join("mods");
+        let record_before = fs::read_to_string(fx.record(mod_id)).unwrap();
+        assert!(mods.join("a.jar").is_file() && mods.join("b.jar").is_file());
+
+        assert!(set_enabled(&fx, mod_id, false).unwrap());
+
+        assert!(mods.join("a.jar.disabled").is_file());
+        assert!(mods.join("b.jar.disabled").is_file());
+        assert!(!mods.join("a.jar").exists() && !mods.join("b.jar").exists());
+        let rows = loadout::entries(&fx.core, fx.loadout_id).unwrap();
+        assert!(!rows[0].enabled);
+        assert_eq!(rows[0].source_path, mods.join("a.jar.disabled"));
+        assert_eq!(
+            fs::read_to_string(fx.record(mod_id)).unwrap(),
+            record_before
+        );
+
+        assert!(set_enabled(&fx, mod_id, true).unwrap());
+        assert!(mods.join("a.jar").is_file() && mods.join("b.jar").is_file());
+        assert!(!mods.join("a.jar.disabled").exists());
+        assert!(!mods.join("b.jar.disabled").exists());
+        let rows = loadout::entries(&fx.core, fx.loadout_id).unwrap();
+        assert!(rows[0].enabled);
+        assert_eq!(rows[0].source_path, mods.join("a.jar"));
+    }
+
+    /// C3b: when the second jar cannot be renamed (its new name is taken, as
+    /// a locked file would also refuse), the first one is put back and the
+    /// row is untouched: all of the mod or none of it.
+    #[test]
+    fn a_multi_jar_rename_that_fails_midway_puts_the_first_jar_back() {
+        let fx = fixture();
+        let mod_id = install_two_jars(&fx);
+        let mods = fx.root.join("mods");
+        fs::write(mods.join("b.jar.disabled"), b"in the way").unwrap();
+        let flag_before = loadout::entries(&fx.core, fx.loadout_id).unwrap()[0].enabled;
+
+        let err = set_enabled(&fx, mod_id, false).unwrap_err().to_string();
+
+        assert!(err.contains("b.jar"), "{err}");
+        assert!(mods.join("a.jar").is_file(), "the first jar is back");
+        assert!(!mods.join("a.jar.disabled").exists());
+        assert!(mods.join("b.jar").is_file());
+        assert_eq!(
+            fs::read(mods.join("b.jar.disabled")).unwrap(),
+            b"in the way"
+        );
+        let rows = loadout::entries(&fx.core, fx.loadout_id).unwrap();
+        assert_eq!(rows[0].enabled, flag_before);
+        assert_eq!(rows[0].source_path, mods.join("a.jar"));
+    }
+
+    /// C3b / C3-0 observation: a mod installed through the install flow starts
+    /// enabled, since its jars are live in `mods/`. (The row is born disabled,
+    /// as for every game; the adapter's `enabled_once_installed` turns it on.)
+    #[test]
+    fn the_adapter_says_a_fresh_install_is_enabled() {
+        assert!(crate::MinecraftAdapter.enabled_once_installed());
+    }
+
+    /// C3a, the critical one: a linked mod that is disabled, enabled,
+    /// uninstalled and removed never alters the shared archive while another
+    /// instance still uses it. Same bytes, same place.
+    #[test]
+    fn uninstalling_then_removing_a_linked_mod_leaves_the_shared_archive_intact() {
+        let fx = fixture();
+        let jar = fx.download("sodium.jar");
+        fs::write(&jar, b"shared archive bytes").unwrap();
+        let mod_id = archived(&fx.core, fx.loadout_id, &jar);
+        // A second instance keeps a line on the same archive.
+        let other = loadout::create_instance(&fx.core, "minecraft", "Autre").unwrap();
+        let other_mod = archived(&fx.core, other.id, &jar);
+        let archive_id = modlab_core::archives::for_mod(&fx.core, mod_id)
+            .unwrap()
+            .unwrap()
+            .id;
+        assert_eq!(
+            modlab_core::archives::for_mod(&fx.core, other_mod)
+                .unwrap()
+                .unwrap()
+                .id,
+            archive_id,
+            "one archive for both instances"
+        );
+
+        let PreparedMod::Files {
+            primary,
+            adjustments,
+            ..
+        } = fx.place(mod_id, &jar).unwrap()
+        else {
+            panic!("a jar is a file");
+        };
+        assert!(same_file(&jar, &primary), "the instance holds a link");
+        modlab_core::install::commit_placed_path(
+            &fx.core,
+            fx.loadout_id,
+            mod_id,
+            &primary,
+            adjustments,
+        )
+        .unwrap();
+        let intact = |step: &str| {
+            assert_eq!(
+                fs::read(&jar).unwrap(),
+                b"shared archive bytes",
+                "archive after {step}"
+            );
+        };
+
+        for enabled in [false, true] {
+            modlab_core::mod_lifecycle::set_enabled(
+                &fx.core,
+                &registry(),
+                fx.data.path(),
+                fx.loadout_id,
+                mod_id,
+                enabled,
+            )
+            .unwrap();
+        }
+        intact("disable and enable");
+
+        modlab_core::mod_lifecycle::uninstall(
+            &fx.core,
+            &registry(),
+            fx.data.path(),
+            fx.loadout_id,
+            mod_id,
+        )
+        .unwrap();
+        assert!(!primary.exists(), "the link left the instance");
+        intact("uninstall");
+
+        let removal = modlab_core::mod_lifecycle::remove(
+            &fx.core,
+            &registry(),
+            fx.data.path(),
+            fx.loadout_id,
+            mod_id,
+        )
+        .unwrap();
+        intact("remove");
+        assert!(jar.is_file(), "the archive stays where it is");
+        assert_eq!(
+            removal.archive,
+            modlab_core::mod_lifecycle::ArchiveOutcome::Kept,
+            "another instance still uses it"
+        );
+    }
+
+    /// Activer/Désactiver has nothing to rename for a pack: the adapter says
+    /// "nothing to do on disk" and the zip stays where it is.
+    #[test]
+    fn disabling_a_pack_moves_no_file_current_behavior() {
+        let fx = fixture();
+        let zip_path = fx.download("faithful.zip");
+        write_zip(&zip_path, &[("pack.mcmeta", "{}")]);
+        let mod_id = archived(&fx.core, fx.loadout_id, &zip_path);
+        let (primary, _) = files_of(fx.place(mod_id, &zip_path).unwrap());
+
+        let change = crate::MinecraftAdapter
+            .set_enabled_files(fx.data.path(), mod_id, &primary, false)
+            .unwrap();
+
+        assert!(change.is_none());
+        assert!(primary.is_file());
+        assert!(!primary.with_extension("zip.disabled").exists());
+    }
+
+    /// C3 will change this: a legacy Forge jar (`mcmod.info`, no `mods.toml`)
+    /// is still sorted as a mod on the download page, through the file name
+    /// list alone, even though no loader is read from it.
+    #[test]
+    fn a_legacy_forge_jar_is_sorted_as_a_mod_by_its_mcmod_info_current_behavior() {
+        let legacy = names(&["mcmod.info", "pack.mcmeta", "assets/mod/lang/en_US.lang"]);
+        assert_eq!(download_page(&legacy), Some(GameSection::Mods));
     }
 }

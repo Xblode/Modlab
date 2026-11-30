@@ -68,6 +68,7 @@ export type ShellMainContentProps = {
   onDeleteMod: (row: ModRow) => void;
   otherBranchesOf: (row: ModRow) => Promise<string[]>;
   onUninstallMod: (row: ModRow) => void;
+  onRedownloadMod: (row: ModRow) => void;
   onRevealFolder: (row: ModRow) => void;
   onRevealArchive: (row: ModRow) => void;
   onOpenPage: (url: string) => void;
@@ -101,6 +102,7 @@ function pageForTab(props: ShellMainContentProps): ReactNode {
     onDeleteMod,
     otherBranchesOf,
     onUninstallMod,
+    onRedownloadMod,
     onRevealFolder,
     onRevealArchive,
     onOpenPage,
@@ -136,6 +138,7 @@ function pageForTab(props: ShellMainContentProps): ReactNode {
           onDelete={(row) => void onDeleteMod(row)}
           otherBranchesOf={otherBranchesOf}
           onUninstall={(row) => void onUninstallMod(row)}
+          onRedownload={(row) => void onRedownloadMod(row)}
           onRevealFolder={onRevealFolder}
           onRevealArchive={onRevealArchive}
           onOpenPage={onOpenPage}

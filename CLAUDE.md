@@ -29,7 +29,7 @@ Gestionnaire d'environnements de jeu personnel, Skyrim d'abord et multi-jeux : u
 - **Code et commentaires en anglais.** Docs et toutes les chaînes affichées à l'écran en français.
 - Git : le remote `origin` (GitHub) existe volontairement (2026-11-13). **Ne jamais pousser sans demande explicite** : c'est une contrainte permanente, pas une préférence ponctuelle.
 - Les tâches vivent dans `.bframe/TACHES.md` (la seule liste de tâches). L'état du projet vit dans `.bframe/ETAT.md`, pas ici.
-- Toute mutation suit le cycle transactionnel : plan → approbation → snapshot → application → vérification → commit (ou rollback automatique en cas d'échec). Ne jamais écrire directement dans les dossiers du jeu ni supprimer quoi que ce soit pour de bon : tout est réversible, avec une corbeille interne au lieu d'une vraie suppression.
+- Toute mutation suit le cycle transactionnel : plan → approbation → snapshot → application → vérification → commit (ou rollback automatique en cas d'échec). Ne jamais écrire directement dans les dossiers du jeu ni supprimer quoi que ce soit pour de bon, sauf, sur demande explicite de l'utilisateur, un élément de la corbeille interne que Windows ne peut pas recevoir, après une confirmation dédiée (décision du 2026-11-29, seule exception) : tout le reste est réversible, avec une corbeille interne au lieu d'une vraie suppression.
 - Contrat d'abord pour tout ce qui est multi-jeux : le Core ne connaît jamais un jeu précis, c'est un `GameAdapter` qui le connaît. Idem pour les plateformes de mods : le Core ne connaît ni Nexus ni CurseForge, c'est un `Provider`.
 
 ## Tests

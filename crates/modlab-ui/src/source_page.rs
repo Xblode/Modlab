@@ -11,6 +11,9 @@
 pub struct CaptureOrigin {
     pub source_host: &'static str,
     pub page_url: Option<String>,
+    /// The id the source gave the exact file (a Nexus `file_id`), read from the
+    /// query of the page the browser was on. `None` when the page carried none.
+    pub file_id: Option<String>,
 }
 
 /// `page` is the open page (`None` when the browser had no real page).
@@ -36,9 +39,14 @@ pub fn capture_origin(page: Option<&str>, file_url: &str) -> CaptureOrigin {
                 .and_then(|url| generic_page(url, file.as_ref()))
         })
         .or_else(|| file.as_ref().and_then(canonical_page));
+    let file_id = page
+        .as_ref()
+        .filter(|url| host_kind(url) == Some("nexus"))
+        .and_then(nexus_file_id);
     CaptureOrigin {
         source_host,
         page_url,
+        file_id,
     }
 }
 
@@ -111,6 +119,63 @@ fn nexus_page(url: &url::Url) -> Option<String> {
         "https://www.nexusmods.com/{}/mods/{}",
         parts[0], parts[2]
     ))
+}
+
+/// The `file_id` of a Nexus page address (`…/mods/123?tab=files&file_id=456`),
+/// only when it is plain digits: it ends up in a link later, so nothing else
+/// is ever kept.
+fn nexus_file_id(url: &url::Url) -> Option<String> {
+    url.query_pairs()
+        .find(|(key, _)| key == "file_id")
+        .map(|(_, value)| value.into_owned())
+        .filter(|value| is_plain_id(value))
+}
+
+fn is_plain_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The page « Retélécharger » opens, built from what the download recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionPage {
+    /// The files tab of the mod aimed at the exact file that was downloaded.
+    Exact(String),
+    /// The page of the mod only (no file id was recorded, or the source is
+    /// not one that can aim at a file).
+    ModPage(String),
+}
+
+impl VersionPage {
+    #[must_use]
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Exact(url) | Self::ModPage(url) => url,
+        }
+    }
+}
+
+/// Build the link to open so the human can download the file again, from the
+/// mod page and the file id stored when the first download started. Nothing
+/// is requested and the expiring download link is never used.
+///
+/// - Nexus mod page and a file id: `<page>?tab=files&file_id=<id>` (the files
+///   tab aimed at that file; the human clicks « Download » there).
+/// - Any other page (Nexus without an id, CurseForge, Modrinth, a plain site):
+///   the page as stored.
+/// - No usable page: `None` (the interface says the link is unknown).
+#[must_use]
+pub fn version_page(page_url: Option<&str>, file_id: Option<&str>) -> Option<VersionPage> {
+    let page = http_url(page_url?)?;
+    if host_kind(&page) == Some("nexus") {
+        if let (Some(canonical), Some(id)) =
+            (nexus_page(&page), file_id.filter(|id| is_plain_id(id)))
+        {
+            return Some(VersionPage::Exact(format!(
+                "{canonical}?tab=files&file_id={id}"
+            )));
+        }
+    }
+    Some(VersionPage::ModPage(page.to_string()))
 }
 
 fn curseforge_page(url: &url::Url) -> Option<String> {
@@ -244,5 +309,96 @@ mod tests {
         let none = capture_origin(None, "");
         assert_eq!(none.source_host, "unknown");
         assert_eq!(none.page_url, None);
+    }
+
+    #[test]
+    fn the_file_id_is_read_from_the_nexus_page_the_browser_was_on() {
+        let origin = capture_origin(
+            Some("https://www.nexusmods.com/skyrimspecialedition/mods/123?tab=files&file_id=456"),
+            "https://cf-files.nexusmods.com/cdn/1704/123/lux-123-1-0-1700000000.7z?expires=1",
+        );
+        assert_eq!(origin.file_id.as_deref(), Some("456"));
+        // The stored page stays the plain mod page (no query).
+        assert_eq!(
+            origin.page_url.as_deref(),
+            Some("https://www.nexusmods.com/skyrimspecialedition/mods/123")
+        );
+
+        let other_order = capture_origin(
+            Some("https://www.nexusmods.com/skyrimspecialedition/mods/123?file_id=789&nmm=1&tab=files"),
+            "https://cf-files.nexusmods.com/cdn/x.7z",
+        );
+        assert_eq!(other_order.file_id.as_deref(), Some("789"));
+    }
+
+    #[test]
+    fn no_file_id_when_the_page_has_none_or_is_not_nexus_or_is_not_plain_digits() {
+        let plain = capture_origin(
+            Some("https://www.nexusmods.com/skyrimspecialedition/mods/123?tab=files"),
+            "https://cf-files.nexusmods.com/cdn/x.7z",
+        );
+        assert_eq!(plain.file_id, None);
+
+        let curse = capture_origin(
+            Some("https://www.curseforge.com/minecraft/mc-mods/jei/files/6000900?file_id=12"),
+            "https://edge.forgecdn.net/files/6000/900/jei.jar",
+        );
+        assert_eq!(curse.file_id, None, "only Nexus pages carry a file_id");
+
+        for bad in ["", "12a", "../1", "1%2F2", "1234567890123"] {
+            let origin = capture_origin(
+                Some(&format!(
+                    "https://www.nexusmods.com/skyrimspecialedition/mods/123?file_id={bad}"
+                )),
+                "https://cf-files.nexusmods.com/cdn/x.7z",
+            );
+            assert_eq!(origin.file_id, None, "{bad:?} is not an id");
+        }
+        // The id is never taken from the download address, only from the page.
+        let from_cdn = capture_origin(None, "https://cf-files.nexusmods.com/cdn/x.7z?file_id=5");
+        assert_eq!(from_cdn.file_id, None);
+    }
+
+    #[test]
+    fn a_nexus_line_with_a_file_id_opens_the_files_tab_aimed_at_that_file() {
+        let page = Some("https://www.nexusmods.com/skyrimspecialedition/mods/12604");
+        assert_eq!(
+            version_page(page, Some("34567")),
+            Some(VersionPage::Exact(
+                "https://www.nexusmods.com/skyrimspecialedition/mods/12604?tab=files&file_id=34567"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_nexus_line_without_a_file_id_falls_back_to_the_page_of_the_mod() {
+        let page = "https://www.nexusmods.com/skyrimspecialedition/mods/12604";
+        for no_id in [None, Some(""), Some("not-a-number"), Some("12 34")] {
+            assert_eq!(
+                version_page(Some(page), no_id),
+                Some(VersionPage::ModPage(page.to_string())),
+                "{no_id:?}"
+            );
+        }
+        assert_eq!(version_page(Some(page), None).unwrap().url(), page);
+    }
+
+    #[test]
+    fn other_sources_open_their_page_even_with_an_id_and_an_unknown_page_gives_nothing() {
+        let curse = "https://www.curseforge.com/minecraft/mc-mods/jei";
+        assert_eq!(
+            version_page(Some(curse), Some("55")),
+            Some(VersionPage::ModPage(curse.to_string()))
+        );
+        let modrinth = "https://modrinth.com/mod/sodium";
+        assert_eq!(
+            version_page(Some(modrinth), None),
+            Some(VersionPage::ModPage(modrinth.to_string()))
+        );
+        assert_eq!(version_page(None, Some("55")), None);
+        assert_eq!(version_page(Some("  "), Some("55")), None);
+        assert_eq!(version_page(Some("javascript:alert(1)"), None), None);
+        assert_eq!(version_page(Some("file:///C:/secret"), None), None);
     }
 }

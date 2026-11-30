@@ -9,7 +9,7 @@ import {
   type RightPaneState,
 } from "../components/Features/Inspector/RightPanel";
 import type { Density } from "../density";
-import type { LoadoutDto } from "../api";
+import { syncBranchFiles, type LoadoutDto } from "../api";
 import type { DetectedGame } from "../api";
 import { expandGameKeepingOthers } from "./shellNavHelpers";
 
@@ -138,7 +138,17 @@ export function useShellNavigation(params: UseShellNavigationParams) {
     }
     if (nextTab) setTab(nextTab);
     try {
+      // The instance folder follows the branch now chosen. A file that
+      // resists, or a game running, only shows a message: the change itself
+      // always goes through.
+      let notice: string | null = null;
+      try {
+        notice = await syncBranchFiles(id);
+      } catch (e) {
+        notice = e instanceof Error ? e.message : String(e);
+      }
       await refresh(id, { hydrateMetadata: false });
+      if (notice) setError(notice);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }

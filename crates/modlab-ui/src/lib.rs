@@ -16,6 +16,7 @@ mod pack_install;
 mod paths;
 mod reconcile;
 mod source_page;
+mod win_recycler;
 
 use commands::launch::{skyrim_install_paths, SessionReportDto};
 use modlab_core::adapter_registry::AdapterRegistry;
@@ -90,6 +91,16 @@ impl AppState {
     /// Claim `mod_id` for one install, inspection, or uninstall.
     pub(crate) fn claim_mod(&self, mod_id: i64) -> Result<ModBusyGuard<'_>, String> {
         let mut busy = self.busy_mods.lock().map_err(|e| e.to_string())?;
+        if busy.contains(&TRASH_RUN) {
+            return Err(
+                "La corbeille est en train d'être vidée : réessaie dans un instant.".into(),
+            );
+        }
+        if busy.contains(&FREE_SPACE_RUN) {
+            return Err(
+                "De l'espace est en train d'être libéré : réessaie dans un instant.".into(),
+            );
+        }
         if !busy.insert(mod_id) {
             return Err("Ce mod a déjà une opération en cours.".into());
         }
@@ -97,6 +108,74 @@ impl AppState {
         Ok(ModBusyGuard {
             state: self,
             mod_id,
+        })
+    }
+}
+
+/// The `busy_mods` entry that stands for « space is being freed » (« Libérer de
+/// l'espace »). Same rule as [`TRASH_RUN`]: no real mod has this id.
+const FREE_SPACE_RUN: i64 = i64::MIN + 1;
+
+/// The `busy_mods` entry that stands for « the trash is being emptied ». No
+/// real mod has this id; while it is there `claim_mod` refuses every mod.
+const TRASH_RUN: i64 = i64::MIN;
+
+impl AppState {
+    /// Claim the whole app for one run of « Vider la corbeille » (or of the
+    /// permanent deletion). Refused if any mod operation holds a claim; while
+    /// held, every `claim_mod` is refused. The check and the claim are one step
+    /// under the `busy_mods` lock, so no operation can start in between.
+    pub(crate) fn claim_trash_run(&self) -> Result<ModBusyGuard<'_>, String> {
+        let mut busy = self.busy_mods.lock().map_err(|e| e.to_string())?;
+        if busy.contains(&TRASH_RUN) {
+            return Err("La corbeille est déjà en train d'être vidée.".into());
+        }
+        if busy.contains(&FREE_SPACE_RUN) {
+            return Err(
+                "De l'espace est en train d'être libéré : réessaie dans un instant.".into(),
+            );
+        }
+        if !busy.is_empty() {
+            return Err(
+                "Un mod est en cours d'installation, de désinstallation ou de suppression : vide la corbeille quand c'est fini."
+                    .into(),
+            );
+        }
+        busy.insert(TRASH_RUN);
+        drop(busy);
+        Ok(ModBusyGuard {
+            state: self,
+            mod_id: TRASH_RUN,
+        })
+    }
+}
+
+impl AppState {
+    /// Claim the whole app for one run of « Libérer de l'espace »: refused if any
+    /// mod operation, the trash run or another free-space run holds a claim; while
+    /// held, every `claim_mod` is refused (one step under the `busy_mods` lock).
+    pub(crate) fn claim_free_space_run(&self) -> Result<ModBusyGuard<'_>, String> {
+        let mut busy = self.busy_mods.lock().map_err(|e| e.to_string())?;
+        if busy.contains(&FREE_SPACE_RUN) {
+            return Err("De l'espace est déjà en train d'être libéré.".into());
+        }
+        if busy.contains(&TRASH_RUN) {
+            return Err(
+                "La corbeille est en train d'être vidée : libère de l'espace quand c'est fini."
+                    .into(),
+            );
+        }
+        if !busy.is_empty() {
+            return Err(
+                "Un mod est en cours d'installation, de désinstallation ou de suppression : libère de l'espace quand c'est fini."
+                    .into(),
+            );
+        }
+        busy.insert(FREE_SPACE_RUN);
+        drop(busy);
+        Ok(ModBusyGuard {
+            state: self,
+            mod_id: FREE_SPACE_RUN,
         })
     }
 }
@@ -889,6 +968,22 @@ pub fn run() {
             // The Core is open and the state is managed: the pass over the
             // archives already on disk can start, off the UI thread.
             reconcile::start(app.handle());
+            // Once: mods installed before the flag started enabled (a safety
+            // copy of the database is taken first). A failure only prints:
+            // the next start tries again.
+            {
+                let state = tauri::Manager::state::<AppState>(app);
+                let outcome = state.core.lock().ok().map(|core| {
+                    modlab_core::enabled_repair::repair_enabled_flags(
+                        &core,
+                        registry(),
+                        &state.data_root,
+                    )
+                });
+                if let Some(Err(e)) = outcome {
+                    eprintln!("[repair] cases des mods installés : {e}");
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -946,6 +1041,13 @@ pub fn run() {
             commands::mods::delete_mod,
             commands::mods::mod_other_branches,
             commands::mods::uninstall_mod,
+            commands::trash::trash_summary,
+            commands::trash::trash_preview,
+            commands::trash::empty_trash,
+            commands::trash::delete_unrecyclable_trash,
+            commands::free_space::free_space_preview,
+            commands::free_space::free_space_run,
+            commands::redownload::redownload_mod,
             commands::browser::reveal_path,
             commands::browser::reveal_instance_folder,
             commands::mods::mod_categories,
@@ -959,6 +1061,7 @@ pub fn run() {
             commands::launch::launch_skse,
             commands::launch::launch_minecraft,
             commands::launch::test_launch_minecraft,
+            commands::launch::sync_branch_files,
             commands::msa::msa_account_status,
             commands::msa::msa_set_client_id,
             commands::msa::msa_begin_login,

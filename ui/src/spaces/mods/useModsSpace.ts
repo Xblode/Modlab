@@ -12,6 +12,7 @@ import {
   setModCategory,
   setModEnabled,
   uninstallMod,
+  redownloadMod,
   revealPath,
   type GameCategory,
   type LoadoutDto,
@@ -298,6 +299,23 @@ export function useModsSpace(params: UseModsSpaceParams) {
     }
   }
 
+  /**
+   * « Retélécharger »: the archive comes back from ModLab's trash when it is still
+   * there; otherwise the page of the right version opens in a NEW web tab and the
+   * person clicks « Download » themselves (ModLab never downloads from Nexus).
+   */
+  async function redownloadModRow(row: ModRow, openPage: (url: string) => void) {
+    if (!activeLoadout) return;
+    try {
+      const result = await redownloadMod(row.modId, activeLoadout.id);
+      setSnap((s) => (s ? { ...s, entries: result.entries } : s));
+      if (result.kind === "open_page" && result.url) openPage(result.url);
+      setToast(result.message);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
   function revealModFolder(row: ModRow) {
     const archive = row.archivePath?.trim();
     let path = row.sourcePath?.trim() ?? "";
@@ -356,6 +374,7 @@ export function useModsSpace(params: UseModsSpaceParams) {
     deleteModRow,
     otherBranchesOf,
     uninstallModRow,
+    redownloadModRow,
     revealModFolder,
     revealModArchive,
   };

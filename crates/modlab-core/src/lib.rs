@@ -16,6 +16,7 @@ use std::path::Path;
 pub mod adapter_registry;
 pub mod archive;
 pub mod archives;
+pub mod branch_sync;
 pub mod conflicts;
 pub mod data_root;
 mod db_backup;
@@ -24,8 +25,10 @@ pub mod dir_listing;
 pub mod download;
 pub mod download_dirs;
 pub mod download_page;
+pub mod enabled_repair;
 pub mod filename_meta;
 pub mod files;
+pub mod free_space;
 pub mod game_adapter;
 pub mod game_locations;
 pub mod game_paths;
@@ -39,8 +42,10 @@ pub mod mod_measure;
 pub mod mod_meta;
 pub mod mod_table;
 pub mod progress;
+pub mod redownload;
 pub mod store;
 pub mod transaction;
+pub mod trash;
 
 pub use data_root::{open_at, resolve_data_root};
 
@@ -483,6 +488,13 @@ impl Core {
         // see `download_page`). Nullable: nothing stored means the Mods table. Additive
         // and idempotent; filled when a download ends and, for older rows, when a branch opens.
         self.add_column_if_missing("mod_", "page", "TEXT")?;
+        // The id the source gave the exact file the human downloaded (a Nexus
+        // `file_id`), read from the page the browser was on when the transfer
+        // started. The Core stores the string and never interprets it: the host
+        // turns it into the page of that version for « Retélécharger ». Additive,
+        // nullable, idempotent; rows downloaded before it have none.
+        self.add_column_if_missing("mod_", "source_file_id", "TEXT")?;
+        self.add_column_if_missing("download", "source_file_id", "TEXT")?;
         self.db.execute_batch(
             "CREATE INDEX IF NOT EXISTS mod_archive_id ON mod_(archive_id);
              CREATE INDEX IF NOT EXISTS download_archive_id ON download(archive_id);",
@@ -1131,11 +1143,29 @@ impl Core {
         )
     }
 
+    /// Remember the source's id of the exact file a transfer started for. An
+    /// empty value never blanks one already stored (a later capture without
+    /// the id keeps what an earlier one learned).
+    pub(crate) fn set_mod_source_file_id(
+        &self,
+        mod_id: i64,
+        source_file_id: Option<&str>,
+    ) -> Result<()> {
+        if let Some(id) = nonempty(source_file_id) {
+            self.db.execute(
+                "UPDATE mod_ SET source_file_id = ?1 WHERE id = ?2",
+                (id, mod_id),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_download_page(
         &self,
         download_id: i64,
         source_host: Option<&str>,
         page_url: Option<&str>,
+        source_file_id: Option<&str>,
     ) -> Result<()> {
         if let Some(host) = nonempty(source_host) {
             self.db.execute(
@@ -1151,18 +1181,26 @@ impl Core {
                 (page, download_id),
             )?;
         }
+        if let Some(id) = nonempty(source_file_id) {
+            self.db.execute(
+                "UPDATE download SET source_file_id = ?1 WHERE id = ?2",
+                (id, download_id),
+            )?;
+        }
         Ok(())
     }
 
+    /// `(source host, page url, source file id)` the ledger row recorded.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn select_download_page(
         &self,
         download_id: i64,
-    ) -> Result<Option<(Option<String>, Option<String>)>> {
+    ) -> Result<Option<(Option<String>, Option<String>, Option<String>)>> {
         self.db
             .query_row(
-                "SELECT source_host, page_url FROM download WHERE id = ?1",
+                "SELECT source_host, page_url, source_file_id FROM download WHERE id = ?1",
                 [download_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(CoreError::from)

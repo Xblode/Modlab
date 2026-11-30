@@ -57,6 +57,7 @@ fn a_file_known_in_another_instance_is_reused_for_a_new_line_here() {
     let origin = download::DownloadOrigin {
         source_host: "nexus".to_string(),
         page_url: Some("https://www.nexusmods.com/skyrimspecialedition/mods/12604".to_string()),
+        ..Default::default()
     };
     let mod_id = download::reuse_known(
         &w.core,

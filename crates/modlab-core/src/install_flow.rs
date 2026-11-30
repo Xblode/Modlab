@@ -264,6 +264,14 @@ impl InstallJob {
             );
         }
         commit_prepared(core, data_root, self.loadout_id, self.mod_id, prepared)?;
+        // A game whose installed files are live (Minecraft's jars) starts the
+        // line enabled: a fresh row is born disabled because an archive
+        // deploys nothing, and nothing else would turn it on.
+        if self.adapter.enabled_once_installed() {
+            if let Err(err) = loadout::set_enabled(core, self.loadout_id, self.mod_id, true) {
+                eprintln!("[install] case non cochée : {err}");
+            }
+        }
         // Whatever started the install (the button, the automatic cycle), the
         // line is sorted again from its archive, so an installed pack is never
         // left on the Mods page.

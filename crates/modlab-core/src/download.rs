@@ -158,6 +158,7 @@ pub fn capture_unmerged_with_origin(
             id,
             Some(origin.source_host.as_str()),
             origin.page_url.as_deref(),
+            origin.file_id.as_deref(),
         )?;
     }
     let mut tx = Transaction::new(core, "download.captured");
@@ -355,10 +356,15 @@ pub struct FinishedDownload {
 
 /// Page and host a client already had when the download started. The Core
 /// stores the strings and does not decide what a host token means.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownloadOrigin {
     pub source_host: String,
     pub page_url: Option<String>,
+    /// The id the source gave the exact file being downloaded (a Nexus
+    /// `file_id`), when the page the client was on carried it. Stored on the
+    /// ledger row and on the mod so « Retélécharger » can open that version's
+    /// page later; the expiring download link is never used for that.
+    pub file_id: Option<String>,
 }
 
 /// File a download into `loadout_id` the moment it starts. The mod is
@@ -735,6 +741,7 @@ fn remember_origin(
         download_id,
         Some(origin.source_host.as_str()),
         origin.page_url.as_deref(),
+        origin.file_id.as_deref(),
     )?;
     core.set_mod_source(
         mod_id,
@@ -742,6 +749,7 @@ fn remember_origin(
         origin.page_url.as_deref(),
         Some(file_url),
     )?;
+    core.set_mod_source_file_id(mod_id, origin.file_id.as_deref())?;
     Ok(())
 }
 
@@ -755,6 +763,7 @@ fn remember_origin_download(
         download_id,
         Some(origin.source_host.as_str()),
         origin.page_url.as_deref(),
+        origin.file_id.as_deref(),
     )?;
     if let Some((_, _, _, _, Some(mod_id))) = core.select_download_binding(download_id)? {
         core.set_mod_source(
@@ -763,6 +772,7 @@ fn remember_origin_download(
             origin.page_url.as_deref(),
             Some(file_url),
         )?;
+        core.set_mod_source_file_id(mod_id, origin.file_id.as_deref())?;
     }
     Ok(())
 }
@@ -774,10 +784,11 @@ fn note_origin_from_download(core: &Core, download_id: i64, mod_id: i64) -> Resu
     let Some((url, file_name, _)) = core.select_download(download_id)? else {
         return Ok(());
     };
-    let (host, page) = core
+    let (host, page, file_id) = core
         .select_download_page(download_id)?
-        .unwrap_or((None, None));
+        .unwrap_or((None, None, None));
     core.set_mod_source(mod_id, host.as_deref(), page.as_deref(), Some(&url))?;
+    core.set_mod_source_file_id(mod_id, file_id.as_deref())?;
     if let Some(version) = version_from_file_name(&file_name) {
         set_version_if_empty(core, mod_id, &version)?;
     }
@@ -2140,6 +2151,7 @@ mod tests {
                 page_url: Some(
                     "https://www.nexusmods.com/skyrimspecialedition/mods/123".to_string(),
                 ),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2374,6 +2386,7 @@ mod tests {
                 page_url: Some(
                     "https://www.nexusmods.com/skyrimspecialedition/mods/123".to_string(),
                 ),
+                ..Default::default()
             },
         )
         .unwrap();

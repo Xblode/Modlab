@@ -183,6 +183,19 @@ pub fn read_jar(jar_path: &Path) -> io::Result<Option<(ModLoader, String, Option
             }
         }
     }
+    // Pre-1.13 Forge jars only have `mcmod.info`; a malformed one stays unknown.
+    if let Some(text) = entry_text(&mut archive, "mcmod.info") {
+        if let Some(first) = crate::archive_meta::parse_mcmod_info(&text)
+            .into_iter()
+            .next()
+        {
+            let name = first
+                .name
+                .or(first.mod_id)
+                .unwrap_or_else(|| jar_stem(jar_path));
+            return Ok(Some((ModLoader::Forge, name, first.version)));
+        }
+    }
     Ok(None)
 }
 
@@ -306,20 +319,39 @@ pub fn import_instance(
     Ok((created, imported))
 }
 
+/// How a file reaches the instance folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// A hard link to the source (the managed archive), so the file takes no
+    /// second copy of the space. Copies instead when the link is impossible
+    /// (another disk, a file system without links).
+    Link,
+    /// The source is a temporary file ModLab made (an extracted jar): moved
+    /// into place, copied when it cannot be moved.
+    Move,
+    /// An independent copy.
+    Copy,
+}
+
 /// Copy one file into `dest_dir` under its own name.
 ///
 /// The copy lands on a temporary name in the same directory and is renamed
 /// into place. An existing file of the same name is refused. A failed copy
 /// moves the temporary file to the trash instead of deleting it.
 pub fn place_file(data_root: &Path, source: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
-    place_file_with_progress(data_root, source, dest_dir, &mut |_| {})
+    place_file_with_progress(data_root, source, dest_dir, Placement::Copy, &mut |_| {})
 }
 
-/// [`place_file`] telling `on_bytes` how many bytes each copied chunk carried.
+/// [`place_file`] with a [`Placement`], telling `on_bytes` how many bytes each
+/// copied chunk carried (a link or a move reports the whole file at once).
+///
+/// A link never opens the shared file for writing, and the placed name can be
+/// renamed or trashed without touching the other name.
 pub fn place_file_with_progress(
     data_root: &Path,
     source: &Path,
     dest_dir: &Path,
+    how: Placement,
     on_bytes: &mut dyn FnMut(u64),
 ) -> Result<PathBuf, String> {
     if !source.is_file() {
@@ -330,23 +362,54 @@ pub fn place_file_with_progress(
         .file_name()
         .ok_or_else(|| format!("chemin sans nom de fichier : {}", source.display()))?;
     let dest = dest_dir.join(file_name);
-    if dest.exists() {
-        return Err(format!(
+    let already = || {
+        format!(
             "{} est déjà installé — désinstalle-le d'abord",
             dest.display()
-        ));
+        )
+    };
+    // A disabled jar holds the name too: enabling it later would collide.
+    let disabled_twin = (jar_state(source) == Some(true))
+        .then(|| dest_dir.join(format!("{}.disabled", file_name.to_string_lossy())));
+    if dest.exists() || disabled_twin.is_some_and(|twin| twin.exists()) {
+        return Err(already());
     }
+    let size = fs::metadata(source).map(|meta| meta.len()).unwrap_or(0);
+    match how {
+        Placement::Link => match fs::hard_link(source, &dest) {
+            Ok(()) => {
+                on_bytes(size);
+                return Ok(dest);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(already()),
+            // Another disk or no link support: copy, as before.
+            Err(_) => {}
+        },
+        Placement::Move => {
+            if fs::rename(source, &dest).is_ok() {
+                on_bytes(size);
+                return Ok(dest);
+            }
+        }
+        Placement::Copy => {}
+    }
+    // The temporary name does not end in `.jar`: a leftover is never loaded.
+    // It is a file ModLab made during this operation, so a failure deletes it
+    // for good (decision "Minecraft (lot C3)", point 6).
+    let _ = data_root;
     let staging = dest_dir.join(format!(
-        ".modlab-installing-{}",
+        ".modlab-installing-{}.part",
         file_name.to_string_lossy()
     ));
-    if staging.exists() {
-        let _ = modlab_core::files::move_to_trash(data_root, &staging);
+    if staging.is_file() {
+        let _ = fs::remove_file(&staging);
     }
-    modlab_core::files::copy_file_with_progress(source, &staging, on_bytes)
-        .map_err(|e| e.to_string())?;
+    if let Err(err) = modlab_core::files::copy_file_with_progress(source, &staging, on_bytes) {
+        let _ = fs::remove_file(&staging);
+        return Err(err.to_string());
+    }
     if let Err(err) = fs::rename(&staging, &dest) {
-        let _ = modlab_core::files::move_to_trash(data_root, &staging);
+        let _ = fs::remove_file(&staging);
         return Err(err.to_string());
     }
     Ok(dest)
@@ -567,36 +630,91 @@ pub(crate) fn set_jar_enabled(jar_path: &Path, enabled: bool) -> io::Result<Path
 }
 
 /// The Minecraft side of Activer/Désactiver (the adapter's
-/// `set_enabled_files`): rename the jar `foo.jar` ↔ `foo.jar.disabled` to
-/// match `enabled`, and say what was done. `None` when there is nothing to
-/// do on disk: a virtual loader row, anything that is not a mod jar (a pack
-/// zip), or a jar that is already in the right form under the stored name.
-/// When the stored name is stale (the file exists under its other form
-/// already right), no rename happens but the row's new `source` is returned.
+/// `set_enabled_files`): rename EVERY jar of the mod, `foo.jar` ↔
+/// `foo.jar.disabled`, to match `enabled`, and say what was done.
+///
+/// The jars are the row's own file (`source`) and the ones the mod's record
+/// `placed/mod-N.txt` names (`recorded`: a zip of several jars places several).
+/// Each is found under either of its two names. When a rename fails midway
+/// (a jar held open by a running game, a name already taken), the ones already
+/// done are put back and the error is returned: all of the mod or none of it.
+///
+/// `None` when there is nothing to do on disk: a virtual loader row, anything
+/// that is not a mod jar (a pack zip), or every jar already in the right form
+/// under the stored name. When the stored name is stale (the file exists
+/// under its other form, already right), no rename happens but the row's new
+/// `source` is returned.
 pub(crate) fn enabled_change(
     source: &Path,
+    recorded: &[PathBuf],
     enabled: bool,
 ) -> Result<Option<modlab_core::game_adapter::EnabledChange>, String> {
     use modlab_core::game_adapter::EnabledChange;
     if source
         .to_string_lossy()
         .starts_with(crate::branch_loader::SOURCE_PREFIX)
-        || jar_state(source).is_none()
     {
         return Ok(None);
     }
-    let current = resolve_existing_jar(source).map_err(|e| e.to_string())?;
-    let target = set_jar_enabled(&current, enabled).map_err(|e| e.to_string())?;
-    if path_key(&target) == path_key(source) {
+    // The row's own jar first, then the recorded ones not already counted.
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut primary: Option<PathBuf> = None;
+    if jar_state(source).is_some() {
+        match resolve_existing_jar(source) {
+            Ok(found) => {
+                primary = Some(found.clone());
+                files.push(found);
+            }
+            // A stale row is tolerated while the record still names jars.
+            Err(err) if recorded.is_empty() => return Err(err.to_string()),
+            Err(_) => {}
+        }
+    }
+    for path in recorded {
+        let Ok(found) = resolve_existing_jar(path) else {
+            continue;
+        };
+        let key = path_key(&enabled_jar_path(&found));
+        if jar_state(&found).is_some()
+            && !files
+                .iter()
+                .any(|file| path_key(&enabled_jar_path(file)) == key)
+        {
+            files.push(found);
+        }
+    }
+    if files.is_empty() {
         return Ok(None);
     }
-    let renames = if target == current {
-        Vec::new()
-    } else {
-        vec![(current, target.clone())]
-    };
+
+    let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut new_source = source.to_path_buf();
+    for file in &files {
+        let target = match set_jar_enabled(file, enabled) {
+            Ok(target) => target,
+            Err(err) => {
+                for (from, to) in renames.iter().rev() {
+                    let _ = fs::rename(to, from);
+                }
+                let name = file
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                return Err(format!("{name} : {err}"));
+            }
+        };
+        if target != *file {
+            renames.push((file.clone(), target.clone()));
+        }
+        if primary.as_ref() == Some(file) {
+            new_source = target;
+        }
+    }
+    if renames.is_empty() && path_key(&new_source) == path_key(source) {
+        return Ok(None);
+    }
     Ok(Some(EnabledChange {
-        source: target,
+        source: new_source,
         renames,
     }))
 }
@@ -1398,5 +1516,114 @@ mod tests {
             .file_name()
             .to_string_lossy()
             .contains("sodium")));
+    }
+
+    // ---- Forge detection (lot C3c: `mcmod.info` is read).
+
+    const LEGACY_FORGE_INFO: &str =
+        r#"[{"modid":"oldmod","name":"Old Mod","version":"1.2.0","mcversion":"1.7.10"}]"#;
+
+    /// A pre-1.13 Forge jar declares itself in `mcmod.info`: it is read as
+    /// Forge, with its name and version, and so is the instance.
+    #[test]
+    fn a_legacy_forge_jar_with_only_mcmod_info_is_detected_as_forge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods = dir.path().join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let jar = jar_with(
+            &mods,
+            "oldmod-1.7.10-1.2.0.jar",
+            &[
+                ("mcmod.info", LEGACY_FORGE_INFO),
+                ("com/example/OldMod.class", "bytes"),
+            ],
+        );
+
+        let (loader, name, version) = read_jar(&jar).unwrap().unwrap();
+        assert_eq!(loader, ModLoader::Forge);
+        assert_eq!(name, "Old Mod");
+        assert_eq!(version.as_deref(), Some("1.2.0"));
+
+        let scanned = scan_dir(&mods).unwrap();
+        assert_eq!(scanned.mods.len(), 1);
+        assert_eq!(scanned.mods[0].loader, ModLoader::Forge);
+        assert_eq!(scanned.mods[0].name, "Old Mod");
+        assert_eq!(scanned.loader, ModLoader::Forge);
+    }
+
+    /// The `{"modList":[...]}` shape and a malformed file (trailing comma,
+    /// raw line break in a string) are read too; an unreadable one is
+    /// unknown, not an error.
+    #[test]
+    fn mcmod_info_shapes_and_broken_json_are_tolerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods = dir.path().join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let wrapped = jar_with(
+            &mods,
+            "a.jar",
+            &[(
+                "mcmod.info",
+                r#"{"modinfoversion":2,"modList":[{"modid":"a","name":"Mod A","version":"3"}]}"#,
+            )],
+        );
+        assert_eq!(read_jar(&wrapped).unwrap().unwrap().1, "Mod A");
+        let broken = jar_with(
+            &mods,
+            "b.jar",
+            &[(
+                "mcmod.info",
+                "[{\"modid\":\"b\",\"name\":\"Mod B\",\"description\":\"line one\nline two\",},]",
+            )],
+        );
+        assert_eq!(read_jar(&broken).unwrap().unwrap().1, "Mod B");
+        let garbage = jar_with(&mods, "c.jar", &[("mcmod.info", "{ not json at all")]);
+        assert!(read_jar(&garbage).unwrap().is_none());
+    }
+
+    /// Forge is recognised only through a `[[mods]]` entry of
+    /// `META-INF/mods.toml`: the file alone, or one without that table, is not
+    /// enough. The same goes for an unreadable one.
+    #[test]
+    fn a_mods_toml_without_a_mods_entry_is_not_detected_as_forge_current_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_table = jar_with(
+            dir.path(),
+            "a.jar",
+            &[("META-INF/mods.toml", "modLoader=\"javafml\"\n")],
+        );
+        let broken = jar_with(
+            dir.path(),
+            "b.jar",
+            &[("META-INF/mods.toml", "this is [not toml")],
+        );
+
+        assert!(read_jar(&no_table).unwrap().is_none());
+        assert!(read_jar(&broken).unwrap().is_none());
+    }
+
+    /// A jar that carries both a Fabric manifest and a Forge one is reported as
+    /// Fabric by `read_jar` (one loader only, the first that matches).
+    #[test]
+    fn a_jar_with_fabric_and_forge_manifests_is_reported_as_fabric_current_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = jar_with(
+            dir.path(),
+            "both.jar",
+            &[
+                (
+                    "fabric.mod.json",
+                    r#"{"schemaVersion":1,"id":"both","name":"Both","version":"1.0"}"#,
+                ),
+                (
+                    "META-INF/mods.toml",
+                    "[[mods]]\nmodId=\"both\"\nversion=\"1.0\"\ndisplayName=\"Both\"\n",
+                ),
+            ],
+        );
+
+        let (loader, _, _) = read_jar(&jar).unwrap().unwrap();
+
+        assert_eq!(loader, ModLoader::Fabric);
     }
 }

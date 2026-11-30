@@ -415,7 +415,7 @@ fn missing_size(
     Ok(dir_size(source_path))
 }
 
-fn dir_size(root: &Path) -> Option<i64> {
+pub(crate) fn dir_size(root: &Path) -> Option<i64> {
     if !root.is_dir() {
         return None;
     }

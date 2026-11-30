@@ -162,6 +162,12 @@ export type ModRow = {
    */
   archiveProblem: "incomplete" | "missing" | "trashed" | null;
   /**
+   * True on an INSTALLED line whose archive is not there any more (set aside by
+   * « Libérer de l'espace », missing, cut). The mod works and nothing is flagged;
+   * Désinstaller warns first because the archive would have to be downloaded again.
+   */
+  archiveGone: boolean;
+  /**
    * The page the line belongs to. The Mods table only ever receives `mods`;
    * lines the game filed under Packs (`packs`) come from `getMinecraftPacks`.
    */
@@ -228,6 +234,18 @@ export async function setModEnabled(
   }
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<ModRow[]>("set_mod_enabled", { loadoutId, modId, enabled });
+}
+
+/**
+ * Branch change: put the instance folder in line with the branch now chosen
+ * (jars renamed `.jar` ↔ `.jar.disabled`). Returns a French message to show
+ * (a game is running, so it waits for the next launch; or a file that resists),
+ * or `null` when all went well. Outside the Tauri shell there is no folder.
+ */
+export async function syncBranchFiles(loadoutId: number): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string | null>("sync_branch_files", { loadoutId });
 }
 
 /** Preview-only: the order the browser fixture was last dragged into. */
@@ -645,6 +663,145 @@ export async function uninstallMod(modId: number, loadoutId: number): Promise<Mo
   if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<ModRow[]>("uninstall_mod", { modId, loadoutId });
+}
+
+/** What the internal trash (`<racine>/trash`) holds: top-level items and size. */
+export type TrashSummary = { items: number; bytes: number };
+
+/** One item of a trash report. `reason` says why it stayed or why Windows
+ * cannot receive it; it is null for an item that went through. */
+export type TrashItem = { name: string; bytes: number; reason: string | null };
+
+/** What « Vider la corbeille » did. `tooBig` items stayed in ModLab's trash:
+ * the Windows recycle bin cannot receive them. */
+export type EmptyTrashResult = {
+  sent: TrashItem[];
+  stayed: TrashItem[];
+  tooBig: TrashItem[];
+  /** Kept for lack of room in the Windows bin: never offered for deletion. */
+  noRoom: TrashItem[];
+  vanished: TrashItem[];
+  /** Incident: left the trash without reaching the Windows bin. */
+  lost: TrashItem[];
+  archivesReleased: number;
+  journalError: string | null;
+};
+
+/** What the dedicated permanent deletion did. `sent` went to the Windows bin
+ * after all, `kept` was not deleted. */
+export type DeleteTrashResult = {
+  deleted: TrashItem[];
+  sent: TrashItem[];
+  kept: TrashItem[];
+  vanished: string[];
+  lost: TrashItem[];
+  archivesReleased: number;
+  journalError: string | null;
+};
+
+/** What « Vider la corbeille » would do, before any action. `blocked` are the
+ * items the Windows bin cannot receive (too big, no room left, no bin), each
+ * with its reason ; a reason that rests on an estimate says « estimée ». */
+export type TrashPreview = {
+  items: number;
+  bytes: number;
+  goingItems: number;
+  goingBytes: number;
+  blocked: TrashItem[];
+  /** Would go if the Windows bin had room: never offered for deletion. */
+  noRoom: TrashItem[];
+};
+
+/** Item count and size of the internal trash. `null` outside the Tauri shell. */
+export async function trashSummary(): Promise<TrashSummary | null> {
+  if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<TrashSummary>("trash_summary");
+}
+
+/** What emptying would do. Sends and deletes nothing. `null` outside the Tauri shell. */
+export async function trashPreview(): Promise<TrashPreview | null> {
+  if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<TrashPreview>("trash_preview");
+}
+
+/** Send the internal trash to the Windows recycle bin. Nothing is deleted:
+ * an item Windows cannot receive stays and comes back in `tooBig`. Refused
+ * while a mod operation, a download or an archive check is running. */
+export async function emptyTrash(): Promise<EmptyTrashResult> {
+  if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<EmptyTrashResult>("empty_trash");
+}
+
+/**
+ * The only permanent deletion of the project. Only for names listed in
+ * `tooBig` by `emptyTrash`, only after the dedicated confirmation. The Core
+ * checks again that each item really is one the Windows bin cannot receive.
+ */
+export async function deleteUnrecyclableTrash(names: string[]): Promise<DeleteTrashResult> {
+  if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<DeleteTrashResult>("delete_unrecyclable_trash", { names });
+}
+
+/** One archive that « Libérer de l'espace » would set aside (or did). */
+export type FreeSpaceItem = { archiveId: number; fileName: string; bytes: number };
+
+/** An archive that was not moved, with the reason (French). */
+export type FreeSpaceLeft = { archiveId: number; fileName: string; reason: string };
+
+/** « N archives, X récupérables » — nothing is moved by asking. */
+export type FreeSpacePreview = { items: FreeSpaceItem[]; bytes: number };
+
+/** What « Libérer de l'espace » did. `failed` archives are back where they were. */
+export type FreeSpaceResult = {
+  freed: FreeSpaceItem[];
+  freedBytes: number;
+  skipped: FreeSpaceLeft[];
+  failed: FreeSpaceLeft[];
+  journalError: string | null;
+};
+
+/** The archives that could go to the internal trash (every line installed, a game
+ * that extracts its archives). `null` outside the Tauri shell. */
+export async function freeSpacePreview(): Promise<FreeSpacePreview | null> {
+  if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<FreeSpacePreview>("free_space_preview");
+}
+
+/** Move the confirmed archives to the internal trash (never a deletion). Refused
+ * while a mod operation, a download or an archive check is running. */
+export async function freeSpaceRun(archiveIds: number[]): Promise<FreeSpaceResult> {
+  if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<FreeSpaceResult>("free_space_run", { archiveIds });
+}
+
+/**
+ * What a click on « Retélécharger » did.
+ * - `restored`: the archive came back (from ModLab's trash, or its file was found again).
+ * - `already_there`: nothing to get.
+ * - `open_page`: open `url` in a new web tab; the person clicks « Download » there.
+ *   `exact` is true when the link aims at the exact file, false for the mod page.
+ * - `unknown_link`: no page is known for this line.
+ */
+export type RedownloadResult = {
+  kind: "restored" | "already_there" | "open_page" | "unknown_link";
+  url: string | null;
+  exact: boolean;
+  message: string;
+  entries: ModRow[];
+};
+
+/** « Retélécharger » on an archived line whose archive is not there. ModLab never
+ * downloads from the source itself. */
+export async function redownloadMod(modId: number, loadoutId: number): Promise<RedownloadResult> {
+  if (!isTauri()) throw new Error("Disponible uniquement dans le shell Tauri.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<RedownloadResult>("redownload_mod", { modId, loadoutId });
 }
 
 /**
@@ -2409,6 +2566,7 @@ function mockSnapshot(): ShellSnapshot {
       downloadedAt: downloadedAt[i] ?? null,
       verifying: false,
       archiveProblem: null,
+      archiveGone: false,
       page: "mods" as const,
       unclassified: false,
     })),

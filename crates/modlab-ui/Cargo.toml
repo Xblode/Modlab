@@ -41,6 +41,12 @@ windows = { version = "=0.62.2", features = [
     "Win32_Security_Cryptography",
     # Background mode for the archive pass's thread (low CPU and disk priority).
     "Win32_System_Threading",
+    # Emptying the internal trash into the Windows recycle bin (`win_recycler`):
+    # IFileOperation, COM, the volume of an item, the bin's own settings (read only).
+    "Win32_UI_Shell",
+    "Win32_System_Com",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
 ] }
 
 [dev-dependencies]

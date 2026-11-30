@@ -1,6 +1,8 @@
+import { useState, type MouseEvent } from "react";
 import { Ico } from "../../../Ico";
 import type { PackLine } from "../../../api";
-import { Checkbox } from "../../ui";
+import { Checkbox, PopoverMenu, PopoverMenuEntries } from "../../ui";
+import { DELETE_MENU_ITEM, DeleteModDialog } from "../Mods/DeleteModDialog";
 
 /**
  * Pack icon (as wide as the Mods table's drag column, but nothing to drag),
@@ -44,19 +46,29 @@ function groupsOf(lines: PackLine[]): Group[] {
 /**
  * The Packs page: packs ModLab downloaded (installed, or waiting for
  * « Installer ») and the files found in the instance folders, one line per
- * file. A file put there by hand has no action: it is not ModLab's.
+ * file. A file put there by hand has no action: it is not ModLab's. A right
+ * click on a ModLab pack offers « Supprimer… », the Mods list's own menu entry
+ * and confirmation (no « Activer »: the game chooses its packs).
  */
 export function PackLinesTable({
   lines,
   busyIds,
   onInstall,
   onUninstall,
+  onDelete,
+  otherBranchesOf,
 }: {
   lines: PackLine[] | null;
   busyIds: ReadonlySet<number>;
   onInstall: (line: PackLine) => void;
   onUninstall: (line: PackLine) => void;
+  onDelete: (line: PackLine) => void;
+  otherBranchesOf: (line: PackLine) => Promise<string[]>;
 }) {
+  const [menu, setMenu] = useState<{ line: PackLine; point: { x: number; y: number } } | null>(
+    null,
+  );
+  const [confirmDelete, setConfirmDelete] = useState<PackLine | null>(null);
   if (lines === null) {
     return (
       <div className="content">
@@ -108,9 +120,30 @@ export function PackLinesTable({
             busyIds={busyIds}
             onInstall={onInstall}
             onUninstall={onUninstall}
+            onMenu={(line, point) => setMenu({ line, point })}
           />
         ))}
       </div>
+      {menu ? (
+        <PopoverMenu chrome="context" anchorPoint={menu.point} onClose={() => setMenu(null)}>
+          <PopoverMenuEntries
+            items={[DELETE_MENU_ITEM]}
+            onSelect={() => {
+              setConfirmDelete(menu.line);
+              setMenu(null);
+            }}
+          />
+        </PopoverMenu>
+      ) : null}
+      {confirmDelete ? (
+        <DeleteModDialog
+          key={confirmDelete.modId}
+          name={confirmDelete.name}
+          otherBranchesOf={() => otherBranchesOf(confirmDelete)}
+          onConfirm={() => onDelete(confirmDelete)}
+          onClose={() => setConfirmDelete(null)}
+        />
+      ) : null}
     </div>
   );
 }
@@ -120,11 +153,13 @@ function GroupBlock({
   busyIds,
   onInstall,
   onUninstall,
+  onMenu,
 }: {
   group: Group;
   busyIds: ReadonlySet<number>;
   onInstall: (line: PackLine) => void;
   onUninstall: (line: PackLine) => void;
+  onMenu: (line: PackLine, point: { x: number; y: number }) => void;
 }) {
   return (
     <>
@@ -151,6 +186,12 @@ function GroupBlock({
               key={`${group.title}-${line.modId ?? "file"}-${line.name}`}
               className="row"
               style={{ display: "grid", gridTemplateColumns: COLS }}
+              onContextMenu={(e: MouseEvent) => {
+                // A file put there by hand is not ModLab's: no menu.
+                if (line.modId == null || busy) return;
+                e.preventDefault();
+                onMenu(line, { x: e.clientX, y: e.clientY });
+              }}
             >
               <div className="pack-ico" aria-hidden="true">
                 <Ico name={group.icon} className="sm" />

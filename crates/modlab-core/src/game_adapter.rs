@@ -1029,6 +1029,34 @@ pub trait GameAdapter: Send + Sync {
         None
     }
 
+    /// True when, once a mod is installed, its downloaded archive is no longer
+    /// needed to play: the installed files are a separate extracted copy
+    /// (Skyrim). Such an archive can be moved to the internal trash to free
+    /// disk space (see [`crate::free_space`]); uninstalling the mod later means
+    /// downloading the archive again. The default is `false`: a game whose
+    /// installed file IS the archive, or a copy that ModLab still reads
+    /// (Minecraft's jars), never has its archives set aside this way.
+    fn archive_unneeded_once_installed(&self) -> bool {
+        false
+    }
+
+    /// True when a mod that has just been installed is live in the game: its
+    /// files are in the game folder and the game loads them as they are
+    /// (Minecraft's jars). Its enabled flag then starts `true`, so the flag
+    /// never says "off" about a file that is on. The default is `false`: the
+    /// install only unpacks, and the human turns the mod on (Skyrim).
+    fn enabled_once_installed(&self) -> bool {
+        false
+    }
+
+    /// Whether the installed file of a line is live in the game right now:
+    /// `Some(true)` active, `Some(false)` switched off, `None` when the
+    /// question has no meaning (a pack, a virtual row, a game with no such
+    /// notion). Read-only. Used by [`crate::enabled_repair`].
+    fn live_on_disk(&self, _data_root: &Path, _mod_id: i64, _source: &Path) -> Option<bool> {
+        None
+    }
+
     /// Put the files of an installed mod in the state `enabled` asks for, and
     /// say what was done. Called by [`crate::mod_lifecycle::set_enabled`] for
     /// the line whose files are at `source` (its `source_path`).

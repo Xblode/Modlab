@@ -23,6 +23,7 @@ import { presentCategory } from "../../../categoryIcon";
 import type { ModConflicts } from "../../../api";
 import { compareModRows, nextModSort, type ModSort, type ModSortKey } from "../../../modSort";
 import { modSortFor, rememberModSort } from "../../../uiMemory";
+import { DELETE_MENU_ITEM, DeleteModDialog } from "./DeleteModDialog";
 import { ConflictBadge } from "./ConflictBadge";
 import { DependencyBadge } from "./DependencyBadge";
 import {
@@ -43,7 +44,7 @@ const ROW_MENU_ITEMS: PopoverMenuEntry[] = [
   { id: "folder", label: "Voir le dossier", icon: "folder" },
   { id: "archive", label: "Voir l'archive", icon: "box" },
   { id: "uninstall", label: "Désinstaller (retour à l'archive)", icon: "history" },
-  { id: "delete", label: "Supprimer…", icon: "trash", danger: true },
+  DELETE_MENU_ITEM,
 ];
 
 /** Distance from the top/bottom edge where a drag starts scrolling the list. */
@@ -245,6 +246,8 @@ type Props = {
   /** Other branches (any instance) that still list the mod; read before Supprimer. */
   otherBranchesOf: (row: ModRow) => Promise<string[]>;
   onUninstall: (row: ModRow) => void;
+  /** « Retélécharger »: bring the archive back (trash) or open the page of the right version. */
+  onRedownload: (row: ModRow) => void;
   onRevealFolder: (row: ModRow) => void;
   onRevealArchive: (row: ModRow) => void;
   /** Open the mod's Nexus/Curse/Modrinth/homepage URL in the SideDrawer browser. */
@@ -274,6 +277,7 @@ export function ModTable({
   onDelete,
   otherBranchesOf,
   onUninstall,
+  onRedownload,
   onRevealFolder,
   onRevealArchive,
   onOpenPage,
@@ -396,22 +400,7 @@ export function ModTable({
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [nameDraft, setNameDraft] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<ModRow | null>(null);
-  /** Where the mod to delete stays; `null` while it is being read. */
-  const [deleteElsewhere, setDeleteElsewhere] = useState<string[] | null>(null);
-  const otherBranchesRef = useRef(otherBranchesOf);
-  otherBranchesRef.current = otherBranchesOf;
-  useEffect(() => {
-    setDeleteElsewhere(null);
-    if (!confirmDelete) return;
-    let live = true;
-    otherBranchesRef
-      .current(confirmDelete)
-      .then((names) => live && setDeleteElsewhere(names))
-      .catch(() => live && setDeleteElsewhere([]));
-    return () => {
-      live = false;
-    };
-  }, [confirmDelete]);
+  const [confirmUninstall, setConfirmUninstall] = useState<ModRow | null>(null);
 
   // ---- Reordering: pointer drag on the grip, or Alt+Up/Down/Home/End on a row ----
   const [drag, setDrag] = useState<Drag | null>(null);
@@ -560,7 +549,12 @@ export function ModTable({
     else if (item.id === "rename") startRename(m);
     else if (item.id === "folder") onRevealFolder(m);
     else if (item.id === "archive") onRevealArchive(m);
-    else if (item.id === "uninstall") onUninstall(m);
+    else if (item.id === "uninstall") {
+      // The archive is gone: say so before the line goes back to an archive that
+      // has to be downloaded again.
+      if (m.archiveGone) setConfirmUninstall(m);
+      else onUninstall(m);
+    }
     else if (item.id === "delete") setConfirmDelete(m);
   }
 
@@ -722,6 +716,22 @@ export function ModTable({
                   <span title="Téléchargement en cours">
                     <Ico name="download" className="sm" />
                   </span>
+                ) : m.status === "archived" && m.archiveProblem != null && !installing ? (
+                  // The archive is not there (set aside, missing, cut): the
+                  // box gives way to « Retélécharger ». The orange icon of the
+                  // État column stays a plain piece of information.
+                  <IconButton
+                    name="download"
+                    title={
+                      m.archiveProblem === "trashed"
+                        ? "Retélécharger : l’archive revient de la corbeille de ModLab si elle y est encore, sinon la page du fichier s’ouvre"
+                        : "Retélécharger : la page du fichier s’ouvre, clique sur « Download »"
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRedownload(m);
+                    }}
+                  />
                 ) : m.status === "archived" ? (
                   // Never a checkbox here: nothing is extracted yet, so
                   // ticking it could not deploy a single file.
@@ -985,16 +995,20 @@ export function ModTable({
           />
         </PopoverMenu>
       ) : null}
-      {confirmDelete ? (
+      {confirmUninstall ? (
         <ConfirmDialog
-          title="Supprimer le mod"
-          body={
-            deleteElsewhere && deleteElsewhere.length > 0
-              ? `« ${confirmDelete.name} » sera retiré de cette branche seulement. Il reste dans : ${deleteElsewhere.join(", ")}. Ses fichiers et son archive ne bougent pas.`
-              : "Les fichiers installés et l'archive iront dans la corbeille de ModLab. L'archive reste si une autre instance s'en sert."
-          }
-          confirmLabel="Supprimer"
-          danger
+          title="Désinstaller le mod"
+          body={`L’archive de « ${confirmUninstall.name} » n’est plus là (libérée, introuvable ou coupée). Le mod sera désinstallé et reviendra à l’état d’archive : il faudra retélécharger l’archive pour le réinstaller.`}
+          confirmLabel="Désinstaller"
+          onConfirm={() => onUninstall(confirmUninstall)}
+          onClose={() => setConfirmUninstall(null)}
+        />
+      ) : null}
+      {confirmDelete ? (
+        <DeleteModDialog
+          key={confirmDelete.modId}
+          name={confirmDelete.name}
+          otherBranchesOf={() => otherBranchesOf(confirmDelete)}
           onConfirm={() => onDelete(confirmDelete)}
           onClose={() => setConfirmDelete(null)}
         />

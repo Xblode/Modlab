@@ -2,11 +2,14 @@
 pub(crate) mod assistant;
 pub(crate) mod browser;
 pub(crate) mod downloads;
+pub(crate) mod free_space;
 pub(crate) mod launch;
 pub(crate) mod loadouts;
 pub(crate) mod mc_loader;
 pub(crate) mod mods;
 pub(crate) mod msa;
 pub(crate) mod paths;
+pub(crate) mod redownload;
 pub(crate) mod settings;
 pub(crate) mod shell;
+pub(crate) mod trash;

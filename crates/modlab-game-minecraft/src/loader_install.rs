@@ -462,7 +462,7 @@ pub fn install(
             assert_loader_version_for_mc(&loader, mc, ver)?;
             ensure_vanilla(instance_root, data_root, loadout_id, mc, progress)?;
             if force {
-                wipe_forge_like_install(instance_root, &loader, mc, ver)?;
+                wipe_forge_like_install(instance_root, data_root, &loader, mc, ver)?;
             }
             install_forge_like(
                 instance_root,
@@ -807,6 +807,8 @@ fn download_adoptium_jre(
         ));
     }
     if dest_root.is_dir() {
+        // Made by ModLab during this operation (downloaded Java): deleted for
+        // good (decision "Minecraft (lot C3)", point 6).
         let _ = fs::remove_dir_all(dest_root);
     }
     fs::create_dir_all(dest_root).map_err(io_err)?;
@@ -818,6 +820,7 @@ fn download_adoptium_jre(
         false,
     );
     extract_zip_to(&zip_path, dest_root)?;
+    // Temporary download made by ModLab: deleted for good (decision C3, point 6).
     let _ = fs::remove_file(&zip_path);
     Ok(())
 }
@@ -1132,8 +1135,10 @@ fn verify_forge_like_artifacts(
 
 /// Drop a prior Forge/NeoForge version folder + processor outputs so a forced
 /// reinstall re-runs PROCESS_MINECRAFT_JAR instead of trusting stale files.
+/// Everything goes to the internal trash, nothing is deleted for good.
 fn wipe_forge_like_install(
     instance_root: &Path,
+    data_root: &Path,
     loader: &str,
     mc: &str,
     loader_ver: &str,
@@ -1141,7 +1146,7 @@ fn wipe_forge_like_install(
     if let Some(json_path) = find_version_json_path(instance_root, loader, mc, Some(loader_ver)) {
         if let Some(dir) = json_path.parent() {
             if dir.is_dir() {
-                fs::remove_dir_all(dir).map_err(io_err)?;
+                modlab_core::files::move_to_trash(data_root, dir).map_err(|e| e.to_string())?;
             }
         }
     }
@@ -1152,7 +1157,7 @@ fn wipe_forge_like_install(
         ] {
             let jar = instance_root.join("libraries").join(&rel);
             if jar.is_file() {
-                let _ = fs::remove_file(&jar);
+                modlab_core::files::move_to_trash(data_root, &jar).map_err(|e| e.to_string())?;
             }
             if let Some(parent) = jar.parent() {
                 let _ = fs::remove_dir(parent);
@@ -1408,6 +1413,7 @@ fn download_to(
     if let Some(sha) = expected_sha1 {
         let got = hex_sha1(&buf);
         if got != sha {
+            // Bad partial download made by ModLab: deleted for good (decision C3, point 6).
             let _ = fs::remove_file(dest);
             return Err(format!("empreinte incorrecte pour {}", dest.display()));
         }
@@ -2179,6 +2185,7 @@ mod tests {
     fn wipe_forge_like_removes_neoforge_version_and_patched() {
         let dir = tempdir().unwrap();
         let root = dir.path();
+        let data = tempdir().unwrap();
         let ver = "26.3.0.118";
         let id = "neoforge-26.3.0.118";
         let version_dir = root.join("versions").join(id);
@@ -2193,7 +2200,7 @@ mod tests {
             .join(neoforge_patched_client_rel(ver));
         fs::create_dir_all(patched.parent().unwrap()).unwrap();
         fs::write(&patched, b"old").unwrap();
-        wipe_forge_like_install(root, "neoforge", "26.3", ver).unwrap();
+        wipe_forge_like_install(root, data.path(), "neoforge", "26.3", ver).unwrap();
         assert!(!version_dir.is_dir());
         assert!(!patched.is_file());
     }
@@ -2276,5 +2283,144 @@ mod tests {
         assert!(dest.is_file());
         let _ = client;
         let _ = progress;
+    }
+
+    /// The trash entry whose name ends with `name` (entries are prefixed).
+    fn trashed_named(data_root: &Path, name: &str) -> Option<PathBuf> {
+        fs::read_dir(modlab_core::files::trash_dir(data_root))
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(name))
+            })
+    }
+
+    // ---- Lot C3c: `wipe_forge_like_install` sends what it removes to the
+    // internal trash. Offline: only the folders it is pointed at.
+
+    /// A forced Forge reinstall removes the whole version folder, whatever it
+    /// holds, and nothing else of the instance.
+    #[test]
+    fn wipe_forge_removes_the_whole_version_folder_and_leaves_the_rest() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let data = tempdir().unwrap();
+        let id = "1.20.1-47.2.0";
+        let version_dir = root.join("versions").join(id);
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::write(version_dir.join(format!("{id}.json")), b"{}").unwrap();
+        fs::write(version_dir.join("extra.txt"), b"anything in the folder").unwrap();
+        let other_version = root.join("versions").join("1.20.1");
+        fs::create_dir_all(&other_version).unwrap();
+        fs::write(other_version.join("1.20.1.json"), b"{}").unwrap();
+        let library = root.join("libraries").join("net/minecraftforge/x.jar");
+        fs::create_dir_all(library.parent().unwrap()).unwrap();
+        fs::write(&library, b"lib").unwrap();
+        for kept in ["mods/a.jar", "config/a.toml", "saves/world/level.dat"] {
+            let path = root.join(kept);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"user data").unwrap();
+        }
+
+        wipe_forge_like_install(root, data.path(), "forge", "1.20.1", "47.2.0").unwrap();
+
+        assert!(!version_dir.exists(), "the folder and its extra file");
+        let trashed = trashed_named(data.path(), id).expect("folder kept in the trash");
+        assert!(trashed.join("extra.txt").is_file());
+        assert!(other_version.join("1.20.1.json").is_file());
+        assert!(library.is_file(), "libraries are not touched for Forge");
+        for kept in ["mods/a.jar", "config/a.toml", "saves/world/level.dat"] {
+            assert!(root.join(kept).is_file(), "{kept}");
+        }
+    }
+
+    /// NeoForge (modern ids): the patched client and the universal jar go,
+    /// their folder only when it ends up empty; a neighbour keeps its folder.
+    #[test]
+    fn wipe_neoforge_removes_the_two_jars_and_only_empty_parent_folders() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let data = tempdir().unwrap();
+        let ver = "26.3.0.118";
+        let id = "neoforge-26.3.0.118";
+        let version_dir = root.join("versions").join(id);
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::write(version_dir.join(format!("{id}.json")), b"{}").unwrap();
+        let libraries = root.join("libraries");
+        let patched = libraries.join(neoforge_patched_client_rel(ver));
+        let universal = libraries.join(neoforge_universal_rel(ver));
+        for jar in [&patched, &universal] {
+            fs::create_dir_all(jar.parent().unwrap()).unwrap();
+            fs::write(jar, b"jar").unwrap();
+        }
+        let neighbour = universal.with_file_name("neighbour.txt");
+        fs::write(&neighbour, b"keep").unwrap();
+
+        wipe_forge_like_install(root, data.path(), "neoforge", "26.3", ver).unwrap();
+
+        assert!(!patched.exists());
+        for jar in [&patched, &universal] {
+            let name = jar.file_name().unwrap().to_string_lossy();
+            assert!(
+                trashed_named(data.path(), &name).is_some(),
+                "{name} in trash"
+            );
+        }
+        assert!(!patched.parent().unwrap().exists(), "emptied folder goes");
+        assert!(!universal.exists());
+        assert!(neighbour.is_file(), "a non-empty folder stays");
+        assert!(universal.parent().unwrap().is_dir());
+        assert!(!version_dir.exists());
+    }
+
+    /// NeoForge on 1.20.1 uses the legacy Forge artifact: no library file is
+    /// listed for removal, only the version folder.
+    #[test]
+    fn wipe_legacy_neoforge_removes_only_the_version_folder() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let data = tempdir().unwrap();
+        let ver = "47.1.106";
+        let id = "1.20.1-47.1.106";
+        let version_dir = root.join("versions").join(id);
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::write(version_dir.join(format!("{id}.json")), b"{}").unwrap();
+        let patched = root
+            .join("libraries")
+            .join(neoforge_patched_client_rel(ver));
+        fs::create_dir_all(patched.parent().unwrap()).unwrap();
+        fs::write(&patched, b"jar").unwrap();
+
+        wipe_forge_like_install(root, data.path(), "neoforge", "1.20.1", ver).unwrap();
+
+        assert!(!version_dir.exists());
+        assert!(patched.is_file());
+    }
+
+    /// Nothing installed under that version: the wipe is a no-op that does
+    /// not fail, and it does not create anything.
+    #[test]
+    fn wipe_without_an_installed_version_is_a_noop() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let data = tempdir().unwrap();
+        let other = root.join("versions").join("1.20.1");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("1.20.1.json"), b"{}").unwrap();
+
+        wipe_forge_like_install(root, data.path(), "forge", "1.20.1", "47.2.0").unwrap();
+        wipe_forge_like_install(
+            &root.join("absent"),
+            data.path(),
+            "forge",
+            "1.20.1",
+            "47.2.0",
+        )
+        .unwrap();
+
+        assert!(other.join("1.20.1.json").is_file());
+        assert!(!root.join("absent").exists());
     }
 }

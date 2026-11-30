@@ -528,6 +528,7 @@ fn file_as_archive(core: &Core, loadout_id: i64, path: &Path) -> Result<i64, Str
     let origin = download::DownloadOrigin {
         source_host: loadout::SOURCE_HOST_MANUAL.to_string(),
         page_url: None,
+        file_id: None,
     };
     let outcome = download::capture_with_origin(
         core,

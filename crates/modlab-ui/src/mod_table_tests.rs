@@ -229,6 +229,7 @@ fn the_row_json_has_exactly_the_keys_the_interface_reads() {
         "downloadedAt",
         "verifying",
         "archiveProblem",
+        "archiveGone",
         "page",
         "unclassified",
     ];

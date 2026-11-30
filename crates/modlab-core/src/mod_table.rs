@@ -83,6 +83,12 @@ pub struct ModTableRow {
     /// `"missing"` (« fichier introuvable »). The table offers no install
     /// for either.
     pub archive_problem: Option<String>,
+    /// True on an INSTALLED line whose archive is not there any more
+    /// (`trashed` by « Libérer de l'espace », `missing`, `incomplete`). The mod
+    /// works, nothing is flagged; Désinstaller warns first because the archive
+    /// would have to be downloaded again to reinstall it.
+    #[serde(default)]
+    pub archive_gone: bool,
     /// The page the line belongs to: `"mods"` or `"packs"`. The Mods table is
     /// built without the `"packs"` lines (see [`mod_table`]); the Packs page
     /// asks for them with [`pack_rows`]. A game decides, through
@@ -139,6 +145,7 @@ fn all_rows(core: &Core, registry: &AdapterRegistry, loadout_id: i64) -> Result<
         .collect();
     let verifying = archives::verifying_mods(core)?;
     let problems = archives::problem_flags(core)?;
+    let archive_gone = archives::archive_gone_mods(core)?;
     let placements = download_page::placements(core)?;
     Ok(rows
         .into_iter()
@@ -195,6 +202,7 @@ fn all_rows(core: &Core, registry: &AdapterRegistry, loadout_id: i64) -> Result<
                 archive_problem: problems
                     .get(&row.mod_id)
                     .map(|state| state.as_str().to_string()),
+                archive_gone: archive_gone.contains(&row.mod_id),
                 page: page.to_string(),
                 unclassified,
             }

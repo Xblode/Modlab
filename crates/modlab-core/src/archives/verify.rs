@@ -719,6 +719,34 @@ fn retire_if_duplicate(
     Ok(None)
 }
 
+/// A download whose file landed on the path of an archive the library already
+/// had a row for (a `trashed`, `missing` or `incomplete` one that « Retélécharger »
+/// asked for) was verified without any merge: the row simply became `ready`
+/// again, with the line the human already had on it and the line the transfer
+/// created. If that new line shares the archive with a live line of the same
+/// instance (any branch) it is the same mod twice: it is hidden (soft delete,
+/// recoverable, journaled) and its ledger row dropped, the existing line stays,
+/// and learns the source file id of the file just downloaded when it had none.
+/// `Ok(None)` when no such second line exists (the normal case of a fresh
+/// download). Never touches the disk.
+pub fn retire_second_line(
+    core: &Core,
+    archive_id: i64,
+    mod_id: i64,
+) -> Result<Option<RetiredLine>> {
+    let retired = retire_if_duplicate(core, archive_id, mod_id, &[mod_id])?;
+    if let Some(line) = &retired {
+        core.db.execute(
+            "UPDATE mod_ SET source_file_id = \
+                 (SELECT source_file_id FROM mod_ WHERE id = ?1) \
+             WHERE id = ?2 AND source_file_id IS NULL \
+               AND (SELECT source_file_id FROM mod_ WHERE id = ?1) IS NOT NULL",
+            (line.mod_id, line.kept_mod_id),
+        )?;
+    }
+    Ok(retired)
+}
+
 fn short(hash: &str) -> &str {
     hash.get(..12).unwrap_or(hash)
 }

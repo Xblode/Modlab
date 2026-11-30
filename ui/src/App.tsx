@@ -646,6 +646,7 @@ export default function App() {
         onDeleteMod={mods.deleteModRow}
         otherBranchesOf={mods.otherBranchesOf}
         onUninstallMod={mods.uninstallModRow}
+        onRedownloadMod={(row) => void mods.redownloadModRow(row, (url) => utility.openWeb(url))}
         onRevealFolder={mods.revealModFolder}
         onRevealArchive={mods.revealModArchive}
         onOpenPage={(url) => utility.openWeb(url)}

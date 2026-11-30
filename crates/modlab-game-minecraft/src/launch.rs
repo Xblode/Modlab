@@ -2545,4 +2545,62 @@ Required version: 3.3.3
             "client jar must be on loader version path after ensure: {cp}"
         );
     }
+
+    /// C3 will change this: preparing a launch never reads, renames or
+    /// removes anything in the instance `mods/` folder (the launcher is the
+    /// only place that would know about the branch's mods, and it does not).
+    /// Only the offline refusal path can be run here (the success path needs
+    /// the Mojang assets and a Java runtime from the network).
+    #[test]
+    fn prepare_launch_leaves_the_mods_folder_untouched_current_behavior() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mods = root.join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(mods.join("enabled.jar"), b"a").unwrap();
+        fs::write(mods.join("off.jar.disabled"), b"b").unwrap();
+        fs::write(mods.join("not-in-any-branch.jar"), b"c").unwrap();
+        let snapshot = || {
+            let mut rows: Vec<(String, Vec<u8>)> = fs::read_dir(&mods)
+                .unwrap()
+                .flatten()
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        fs::read(e.path()).unwrap(),
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        let before = snapshot();
+        let mc = "1.20.1";
+        let version_dir = root.join("versions").join(mc);
+        fs::create_dir_all(&version_dir).unwrap();
+        write_client_jar_with_main(&client_jar_path(root, mc));
+        fs::write(
+            version_dir.join(format!("{mc}.json")),
+            br#"{"id":"1.20.1","mainClass":"net.minecraft.client.main.Main","libraries":[]}"#,
+        )
+        .unwrap();
+        let req = LaunchRequest {
+            instance_root: root,
+            data_root: &data,
+            loadout_id: 1,
+            loader: "fabric",
+            mc,
+            loader_ver: Some("0.15.11"),
+            player_name: "Player",
+            online_auth: None,
+        };
+
+        let err = prepare_launch(&req).unwrap_err();
+
+        assert!(err.contains("Installer Fabric"), "{err}");
+        assert_eq!(snapshot(), before);
+        assert!(!mods.join("not-in-any-branch.jar.disabled").exists());
+    }
 }

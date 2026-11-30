@@ -382,22 +382,47 @@ pub(crate) fn mod_other_branches(
         .map_err(|e| e.to_string())
 }
 
+/// True while a Minecraft session runs on the instance `loadout_id` belongs
+/// to: another game's session, or another instance's, does not count. When
+/// the session's branch is not known yet (the very start of a launch), a
+/// Minecraft branch is treated as concerned: refusing is the safe side.
+pub(crate) fn minecraft_session_on(
+    core: &Core,
+    state: &AppState,
+    loadout_id: i64,
+) -> Result<bool, String> {
+    if !state.game_running.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let session = state
+        .active_session_loadout
+        .lock()
+        .map_err(|e| e.to_string())
+        .map(|slot| *slot)?;
+    let loadouts = loadout::list(core).map_err(|e| e.to_string())?;
+    let Some(target) = loadouts
+        .iter()
+        .find(|l| l.id == loadout_id && l.game_id == MinecraftAdapter.id())
+    else {
+        return Ok(false);
+    };
+    Ok(match session {
+        None => true,
+        Some(running) => loadouts
+            .iter()
+            .any(|l| l.id == running && l.instance_id == target.instance_id),
+    })
+}
+
 /// Minecraft holds its jars open while a session runs: moving them then
-/// fails or corrupts the run. Skyrim is unchanged (to be discussed).
+/// fails or corrupts the run. Only the running game's instance is concerned.
 fn refuse_during_minecraft_session(
     core: &Core,
     state: &AppState,
     loadout_id: i64,
     what: &str,
 ) -> Result<(), String> {
-    if !state.game_running.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    let is_minecraft = loadout::list(core)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .any(|l| l.id == loadout_id && l.game_id == MinecraftAdapter.id());
-    if is_minecraft {
+    if minecraft_session_on(core, state, loadout_id)? {
         return Err(format!(
             "Une partie est en cours : les mods ne peuvent pas être {what} avant sa fin."
         ));

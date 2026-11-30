@@ -6,7 +6,8 @@
 //!
 //! Read locally, and only these places:
 //! `fabric.mod.json`, `quilt.mod.json`, `META-INF/neoforge.mods.toml`,
-//! `META-INF/mods.toml`, then the file name when none of those named a
+//! `META-INF/mods.toml`, the pre-1.13 Forge `mcmod.info` (JSON, often
+//! malformed: read leniently, unknown at worst), then the file name when none of those named a
 //! Minecraft version. A jar that carries more than one of those files
 //! reports every loader. `${file.jarVersion}` is read from `MANIFEST.MF`.
 //! Nothing is downloaded and nothing is scraped. A value the file does not
@@ -80,8 +81,146 @@ pub fn own_ids(path: &Path) -> Vec<String> {
             }
         }
     }
+    if ids.is_empty() {
+        if let Some(text) = entry_text(&mut archive, "mcmod.info") {
+            ids = legacy_own_ids(&text);
+        }
+    }
     append_jarjar_ids(&mut archive, &mut ids);
     ids
+}
+
+/// One mod declared by a pre-1.13 Forge `mcmod.info`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct LegacyForgeMod {
+    pub mod_id: Option<String>,
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub mc_version: Option<String>,
+    pub description: Option<String>,
+}
+
+/// Read `mcmod.info`: a list of mods, or `{"modList":[...]}`, or one object.
+/// These files are very often not valid JSON (trailing commas, raw line
+/// breaks inside strings, a BOM): a lenient second pass repairs those, and
+/// anything still unreadable yields an empty list, never an error.
+pub(crate) fn parse_mcmod_info(text: &str) -> Vec<LegacyForgeMod> {
+    let text = text.trim_start_matches('\u{feff}');
+    let json: serde_json::Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(_) => match serde_json::from_str(&repair_loose_json(text)) {
+            Ok(value) => value,
+            Err(_) => return Vec::new(),
+        },
+    };
+    let list: Vec<&serde_json::Value> = match &json {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        serde_json::Value::Object(map) => match map.get("modList").or_else(|| map.get("modlist")) {
+            Some(serde_json::Value::Array(items)) => items.iter().collect(),
+            _ => vec![&json],
+        },
+        _ => Vec::new(),
+    };
+    list.into_iter()
+        .filter(|item| item.is_object())
+        .filter_map(|item| {
+            let found = LegacyForgeMod {
+                mod_id: json_string(item, "modid").or_else(|| json_string(item, "modId")),
+                name: json_string(item, "name"),
+                version: json_string(item, "version").filter(|v| !is_placeholder(v)),
+                mc_version: json_string(item, "mcversion"),
+                description: json_string(item, "description"),
+            };
+            (found.mod_id.is_some() || found.name.is_some()).then_some(found)
+        })
+        .collect()
+}
+
+/// Best-effort repair of the usual `mcmod.info` mistakes: raw control
+/// characters inside strings become spaces, and trailing commas go.
+fn repair_loose_json(text: &str) -> String {
+    let mut spaced = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            } else if ch.is_control() {
+                spaced.push(' ');
+                continue;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        }
+        spaced.push(ch);
+    }
+    let chars: Vec<char> = spaced.chars().collect();
+    let mut result = String::with_capacity(chars.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for (i, &ch) in chars.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        } else if ch == ',' {
+            let next = chars[i + 1..].iter().find(|c| !c.is_whitespace());
+            if matches!(next, Some(']' | '}')) {
+                continue;
+            }
+        }
+        result.push(ch);
+    }
+    result
+}
+
+fn from_mcmod_info(text: &str) -> Option<ArchiveMetadata> {
+    let first = parse_mcmod_info(text).into_iter().next()?;
+    Some(ArchiveMetadata {
+        name: first.name.or(first.mod_id),
+        version: first.version,
+        game_versions: first.mc_version.into_iter().collect(),
+        ..ArchiveMetadata::default()
+    })
+}
+
+fn legacy_own_ids(text: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in parse_mcmod_info(text).into_iter().filter_map(|m| m.mod_id) {
+        if !ids.iter().any(|seen| seen.eq_ignore_ascii_case(&id)) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn clues_from_mcmod_info(text: &str) -> Option<CategoryClues> {
+    let mods = parse_mcmod_info(text);
+    if mods.is_empty() {
+        return None;
+    }
+    let mut clues = CategoryClues::default();
+    for item in mods {
+        if let Some(id) = item.mod_id {
+            push_unique(&mut clues.mod_ids, id);
+        }
+        if let Some(name) = item.name {
+            push_unique(&mut clues.names, name);
+        }
+        if clues.description.is_none() {
+            clues.description = item.description;
+        }
+    }
+    Some(clues)
 }
 
 fn quilt_own_id(text: &str) -> Option<String> {
@@ -146,6 +285,9 @@ fn nested_root_ids<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Vec<String> {
                 return ids;
             }
         }
+    }
+    if let Some(text) = entry_text(archive, "mcmod.info") {
+        return legacy_own_ids(&text);
     }
     Vec::new()
 }
@@ -212,6 +354,15 @@ fn read_zip<R: Read + Seek>(archive: &mut ZipArchive<R>, file_name: &str) -> Arc
         if let Some(part) = from_toml(&text) {
             absorb(&mut meta, part);
             push_unique(&mut meta.loaders, "forge".to_string());
+        }
+    }
+    // Pre-1.13 Forge: only when no modern manifest named a loader.
+    if meta.loaders.is_empty() {
+        if let Some(text) = entry_text(archive, "mcmod.info") {
+            if let Some(part) = from_mcmod_info(&text) {
+                absorb(&mut meta, part);
+                push_unique(&mut meta.loaders, "forge".to_string());
+            }
         }
     }
     meta.version = resolve_jar_version(meta.version, jar_version.as_deref());
@@ -824,6 +975,11 @@ pub fn category_clues(path: &Path) -> CategoryClues {
             }
         }
     }
+    if let Some(text) = entry_text(&mut archive, "mcmod.info") {
+        if let Some(clues) = clues_from_mcmod_info(&text) {
+            return clues;
+        }
+    }
     CategoryClues::default()
 }
 
@@ -1282,5 +1438,40 @@ type="required"
             .dependencies
             .iter()
             .any(|d| d.id == "optifabric" && d.kind == DependencyKind::Incompatible));
+    }
+
+    /// `mcmod.info` (pre-1.13 Forge) is read: loader, name, version, Minecraft
+    /// version, id and clues come out of it, even when the JSON is malformed.
+    #[test]
+    fn a_legacy_forge_jar_with_mcmod_info_declares_forge() {
+        let bytes = zip_bytes(&[
+            (
+                "mcmod.info",
+                r#"[{"modid":"oldmod","name":"Old Mod","version":"1.2.0","mcversion":"1.7.10",}]"#,
+            ),
+            ("com/example/OldMod.class", "bytes"),
+        ]);
+
+        let meta = read_bytes("oldmod-1.7.10-1.2.0.jar", &bytes);
+
+        assert_eq!(meta.loaders, vec!["forge".to_string()]);
+        assert_eq!(meta.name.as_deref(), Some("Old Mod"));
+        assert_eq!(meta.version.as_deref(), Some("1.2.0"));
+        assert!(meta.game_versions.contains(&"1.7.10".to_string()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oldmod-1.7.10-1.2.0.jar");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(own_ids(&path), vec!["oldmod".to_string()]);
+        assert_eq!(category_clues(&path).mod_ids, vec!["oldmod".to_string()]);
+    }
+
+    /// A `mcmod.info` that cannot be read at all leaves the jar unknown.
+    #[test]
+    fn an_unreadable_mcmod_info_stays_unknown() {
+        let bytes = zip_bytes(&[("mcmod.info", "{ definitely [ not json")]);
+        let meta = read_bytes("x.jar", &bytes);
+        assert!(meta.loaders.is_empty());
+        assert_eq!(meta.name, None);
     }
 }

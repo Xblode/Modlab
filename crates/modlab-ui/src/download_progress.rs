@@ -404,6 +404,7 @@ mod tests {
             file_url: url.into(),
             source_host: "nexus".into(),
             page_url: None,
+            file_id: None,
         }
     }
 

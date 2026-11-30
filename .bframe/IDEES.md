@@ -70,6 +70,7 @@ Une ligne datée par idée, sous son sujet. Une idée n'est pas une décision. L
 ## Installation du logiciel
 
 - 2026-11-29 : Pas d'emplacement fixe (`F:\ModLab`) codé en dur pour les données : c'est l'utilisateur qui choisit où installer ModLab. → Décidé le 2026-11-29 (logiciel et données séparés, dossier de données choisi au premier lancement), au lot D.
+- 2026-11-30 : Un `.exe` dans le dossier du projet pour lancer ModLab vite, sans terminal.
 
 ## Métadonnées
 

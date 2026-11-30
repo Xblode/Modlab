@@ -38,6 +38,8 @@ import {
   type WebHomepageKind,
 } from "../../../webHomepage";
 import { DesignSystemPage } from "./DesignSystemPage";
+import { FreeSpaceRow } from "./FreeSpaceRow";
+import { TrashRow } from "./TrashRow";
 
 export type SettingsMenu =
   | "general"
@@ -831,11 +833,8 @@ export function SettingsPane({
           />
         </SettingsGroup>
         <SettingsGroup title="Suppression">
-          <SettingsRow
-            title="Corbeille interne"
-            desc="ModLab ne supprime jamais un fichier directement : chaque suppression passe par une corbeille interne et reste réversible."
-            control={<Badge tone="root">toujours actif</Badge>}
-          />
+          <TrashRow onError={onUnwired} />
+          <FreeSpaceRow onError={onUnwired} />
         </SettingsGroup>
       </Page>
     );

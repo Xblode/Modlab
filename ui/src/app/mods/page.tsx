@@ -33,6 +33,7 @@ export default function ModsPage({
   onDelete,
   otherBranchesOf,
   onUninstall,
+  onRedownload,
   onRevealFolder,
   onRevealArchive,
   onOpenPage,
@@ -68,6 +69,8 @@ export default function ModsPage({
   onDelete: (row: ModRow) => void;
   otherBranchesOf: (row: ModRow) => Promise<string[]>;
   onUninstall: (row: ModRow) => void;
+  /** « Retélécharger » on an archived row whose archive is not there. */
+  onRedownload: (row: ModRow) => void;
   onRevealFolder: (row: ModRow) => void;
   onRevealArchive: (row: ModRow) => void;
   onOpenPage: (url: string) => void;
@@ -141,6 +144,7 @@ export default function ModsPage({
       onDelete={onDelete}
       otherBranchesOf={otherBranchesOf}
       onUninstall={onUninstall}
+      onRedownload={onRedownload}
       onRevealFolder={onRevealFolder}
       onRevealArchive={onRevealArchive}
       onOpenPage={onOpenPage}

@@ -1015,3 +1015,176 @@ fn c2b_set_enabled_is_refused_when_busy_running_or_not_installed() {
     // The claims were released: the call now goes through.
     run_set_enabled(&env.state, loadout_id, mod_id, false).unwrap();
 }
+
+/// A running Skyrim session does not block Minecraft mods: only the running
+/// game's own instance is concerned. The same calls go through.
+#[test]
+fn c3_a_running_skyrim_session_does_not_block_minecraft_mods() {
+    let env = env();
+    let skyrim = env.skyrim();
+    let loadout_id = env.minecraft();
+    let mod_id = env.archived(loadout_id, "iris.jar", write_placeholder);
+    let archive = env.root().join("downloads").join("iris.jar");
+    env.install(mod_id, loadout_id, &archive, &[], false)
+        .unwrap();
+    env.state.game_running.store(true, Ordering::SeqCst);
+    *env.state.active_session_loadout.lock().unwrap() = Some(skyrim);
+
+    run_set_enabled(&env.state, loadout_id, mod_id, false).unwrap();
+    run_set_enabled(&env.state, loadout_id, mod_id, true).unwrap();
+    run_uninstall(&env.state, mod_id, loadout_id).unwrap();
+    assert_eq!(env.status(loadout_id, mod_id), loadout::STATUS_ARCHIVED);
+    run_delete(&env.state, mod_id, loadout_id).unwrap();
+}
+
+/// A running Minecraft session blocks Désinstaller, Supprimer and Activer on
+/// a mod of its own instance (any branch of it), and nothing moves.
+#[test]
+fn c3_a_running_minecraft_session_blocks_its_own_instance_mods() {
+    let env = env();
+    let loadout_id = env.minecraft();
+    let mod_id = env.archived(loadout_id, "iris.jar", write_placeholder);
+    let archive = env.root().join("downloads").join("iris.jar");
+    env.install(mod_id, loadout_id, &archive, &[], false)
+        .unwrap();
+    let installed = env.source_of(loadout_id, mod_id);
+    let flag_before = enabled_of(&env, loadout_id, mod_id);
+    env.state.game_running.store(true, Ordering::SeqCst);
+    *env.state.active_session_loadout.lock().unwrap() = Some(loadout_id);
+
+    let uninstall = run_uninstall(&env.state, mod_id, loadout_id).unwrap_err();
+    let delete = run_delete(&env.state, mod_id, loadout_id).unwrap_err();
+    let toggle = run_set_enabled(&env.state, loadout_id, mod_id, false).unwrap_err();
+
+    for err in [&uninstall, &delete, &toggle] {
+        assert!(err.contains("Une partie est en cours"), "{err}");
+    }
+    assert!(installed.is_file() && archive.is_file(), "nothing moved");
+    assert_eq!(env.status(loadout_id, mod_id), loadout::STATUS_INSTALLED);
+    assert_eq!(enabled_of(&env, loadout_id, mod_id), flag_before);
+    assert!(env.trash().is_empty());
+
+    env.state.game_running.store(false, Ordering::SeqCst);
+    run_set_enabled(&env.state, loadout_id, mod_id, false).unwrap();
+}
+
+/// Installer is not blocked while a game runs (the decision says it stays
+/// allowed, to be picked up at the next launch). The
+/// jar lands in the instance `mods/` folder even with the flag raised.
+#[test]
+fn c3_installing_a_minecraft_mod_is_allowed_during_a_session() {
+    let env = env();
+    let loadout_id = env.minecraft();
+    let mod_id = env.archived(loadout_id, "iris.jar", |path| write_placeholder(path));
+    let archive = env.root().join("downloads").join("iris.jar");
+    env.state.game_running.store(true, Ordering::SeqCst);
+
+    env.install(mod_id, loadout_id, &archive, &[], false)
+        .unwrap();
+
+    env.state.game_running.store(false, Ordering::SeqCst);
+    assert_eq!(env.status(loadout_id, mod_id), loadout::STATUS_INSTALLED);
+    assert!(env.source_of(loadout_id, mod_id).is_file());
+}
+
+// ------------------------------------------------------------------- C3b
+
+/// One Minecraft mod installed through the install flow, and a second branch
+/// of the same instance. Returns `(main, side, mod_id, live jar)`.
+fn two_branches_with_a_jar(env: &Env) -> (i64, i64, i64, PathBuf) {
+    let main = env.minecraft();
+    let mod_id = env.archived(main, "iris.jar", write_placeholder);
+    let archive = env.root().join("downloads").join("iris.jar");
+    env.install(mod_id, main, &archive, &[], false).unwrap();
+    let jar = env.source_of(main, mod_id);
+    let side = {
+        let core = env.state.core.lock().unwrap();
+        loadout::create_branch(&core, main, "Side").unwrap().id
+    };
+    (main, side, mod_id, jar)
+}
+
+/// C3-0 observation, answered: a Minecraft mod installed through the flow
+/// starts enabled (its jar is live in `mods/`); Skyrim's still starts off.
+#[test]
+fn c3b_a_fresh_minecraft_install_starts_enabled_and_a_skyrim_one_does_not() {
+    let env = env();
+    let (main, _side, mod_id, jar) = two_branches_with_a_jar(&env);
+    assert!(jar.is_file());
+    assert!(enabled_of(&env, main, mod_id));
+
+    let skyrim = env.skyrim();
+    let sky_mod = env.archived(skyrim, "mod.zip", write_placeholder);
+    let content = env.staging(sky_mod);
+    write_tree(&content, &[("meshes/a.nif", "mesh")]);
+    env.install(sky_mod, skyrim, &content, &[], false).unwrap();
+    assert!(!enabled_of(&env, skyrim, sky_mod));
+}
+
+/// Branch change: the jar follows the branch, both ways; a game running
+/// defers it, says so, and touches nothing.
+#[test]
+fn c3b_the_branch_change_renames_the_jar_and_a_running_game_defers_it() {
+    let env = env();
+    let (main, side, mod_id, jar) = two_branches_with_a_jar(&env);
+    let disabled = jar.with_file_name("iris.jar.disabled");
+    {
+        let core = env.state.core.lock().unwrap();
+        loadout::set_enabled(&core, side, mod_id, false).unwrap();
+    }
+
+    assert_eq!(
+        crate::commands::launch::run_sync_branch_files(&env.state, side),
+        Ok(None)
+    );
+    assert!(disabled.is_file() && !jar.exists());
+
+    env.state.game_running.store(true, Ordering::SeqCst);
+    let notice = crate::commands::launch::run_sync_branch_files(&env.state, main)
+        .unwrap()
+        .expect("a message");
+    assert!(notice.contains("prochain lancement"), "{notice}");
+    assert!(disabled.is_file() && !jar.exists(), "nothing moved");
+    env.state.game_running.store(false, Ordering::SeqCst);
+
+    assert_eq!(
+        crate::commands::launch::run_sync_branch_files(&env.state, main),
+        Ok(None)
+    );
+    assert!(jar.is_file() && !disabled.exists());
+}
+
+/// A file that cannot be put in order: the branch change only reports it,
+/// and the launch refuses, naming the file, before anything else is done.
+#[test]
+fn c3b_a_jar_that_cannot_be_renamed_stops_the_launch_with_a_clear_message() {
+    let env = env();
+    let (_main, side, mod_id, jar) = two_branches_with_a_jar(&env);
+    {
+        let core = env.state.core.lock().unwrap();
+        loadout::set_enabled(&core, side, mod_id, false).unwrap();
+    }
+    // The name the jar must take is already used: the rename is refused, as a
+    // jar held open by another program would be.
+    let in_the_way = jar.with_file_name("iris.jar.disabled");
+    fs::write(&in_the_way, b"in the way").unwrap();
+
+    let notice = crate::commands::launch::run_sync_branch_files(&env.state, side)
+        .unwrap()
+        .expect("a message");
+    assert!(
+        notice.contains("iris") && notice.contains("prochain lancement"),
+        "{notice}"
+    );
+    assert!(jar.is_file(), "the jar stays as it was");
+
+    let Err(refused) =
+        crate::commands::launch::prepare_minecraft_launch(&env.state, side, "Player")
+    else {
+        panic!("the launch must be refused");
+    };
+    assert!(refused.contains("Lancement annulé"), "{refused}");
+    assert!(refused.contains("iris"), "{refused}");
+    assert!(jar.is_file());
+    assert_eq!(fs::read(&in_the_way).unwrap(), b"in the way");
+}

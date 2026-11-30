@@ -127,6 +127,8 @@ pub struct PendingOrigin {
     pub file_url: String,
     pub source_host: String,
     pub page_url: Option<String>,
+    /// The id of the exact file, when the page the browser was on carried it.
+    pub file_id: Option<String>,
 }
 
 /// One transfer `begin` filed, remembered so the finish event can find it
@@ -246,6 +248,7 @@ pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
     let origin = download::DownloadOrigin {
         source_host: parsed.source_host.to_string(),
         page_url: parsed.page_url.clone(),
+        file_id: parsed.file_id.clone(),
     };
     remember_pending(
         &state,
@@ -253,6 +256,7 @@ pub fn on_requested(webview: &Webview, url: &str, destination: &mut PathBuf) {
             file_url: url.to_string(),
             source_host: origin.source_host.clone(),
             page_url: origin.page_url.clone(),
+            file_id: origin.file_id.clone(),
         },
     );
     let Some(loadout_id) = loadout_id else {
@@ -385,6 +389,7 @@ pub fn on_starting(app: &AppHandle, url: &str, announced: Option<u64>) -> bool {
             .map(|pending| download::DownloadOrigin {
                 source_host: pending.source_host.clone(),
                 page_url: pending.page_url.clone(),
+                file_id: pending.file_id.clone(),
             })
     });
     let recognized = modlab_game_skyrim::tool_archive::recognize(&item.file_name, url);
@@ -787,6 +792,7 @@ fn finish(app: &AppHandle, url: &str, path: Option<PathBuf>, success: bool, mode
     let filed_origin = pending.map(|item| download::DownloadOrigin {
         source_host: item.source_host,
         page_url: item.page_url,
+        file_id: item.file_id,
     });
     let Ok(outcome) =
         download::capture_with_origin(&core, url, &file_name, &path, size, filed_origin.as_ref())
@@ -1021,6 +1027,7 @@ fn verify_archive(app: &AppHandle, state: &AppState, after: &AfterFinish, archiv
                 "[dl] {} laissé sans empreinte : {reason}",
                 job.path.display()
             );
+            message = second_line_message(state, archive_id, after.mod_id);
             job.path.clone()
         }
         Verdict::Replaced { retired, .. } => {
@@ -1029,7 +1036,12 @@ fn verify_archive(app: &AppHandle, state: &AppState, after: &AfterFinish, archiv
             }
             job.path.clone()
         }
-        Verdict::Registered => job.path.clone(),
+        Verdict::Registered => {
+            // The file may have landed on the path of an archive the library
+            // already had a row (and a line) for (« Retélécharger »).
+            message = second_line_message(state, archive_id, after.mod_id);
+            job.path.clone()
+        }
     };
     let _ = app.emit(
         "download://verified",
@@ -1043,6 +1055,24 @@ fn verify_archive(app: &AppHandle, state: &AppState, after: &AfterFinish, archiv
             message,
         },
     );
+}
+
+/// A transfer whose file took the place of an archive the person already had a
+/// line for leaves two lines of one instance on one archive: the transfer's own
+/// line is hidden (the existing one stays). Returns the sentence the shell shows.
+fn second_line_message(state: &AppState, archive_id: i64, mod_id: i64) -> Option<String> {
+    let core = state.core.lock().ok()?;
+    match archives::retire_second_line(&core, archive_id, mod_id) {
+        Ok(Some(line)) => Some(format!(
+            "L'archive de « {} » est de retour : la ligne existante est gardée.",
+            line.name
+        )),
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("[dl] ligne en double non retirée : {e}");
+            None
+        }
+    }
 }
 
 fn download_already_filed(core: &Core, path: &Path, file_name: &str) -> bool {

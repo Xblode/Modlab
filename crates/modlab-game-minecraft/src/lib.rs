@@ -185,14 +185,30 @@ impl GameAdapter for MinecraftAdapter {
         install::retract(data_root, mod_id, source)
     }
 
+    fn enabled_once_installed(&self) -> bool {
+        // The jars are in `mods/` under their live names as soon as they are
+        // placed: the flag must say so.
+        true
+    }
+
+    fn live_on_disk(&self, _data_root: &Path, _mod_id: i64, source: &Path) -> Option<bool> {
+        // A mod jar under its `.jar` name that is there; a `.jar.disabled`
+        // is off; a pack zip or a virtual row has no such state.
+        match instance::jar_state(source)? {
+            true => source.is_file().then_some(true),
+            false => Some(false),
+        }
+    }
+
     fn set_enabled_files(
         &self,
-        _data_root: &Path,
-        _mod_id: i64,
+        data_root: &Path,
+        mod_id: i64,
         source: &Path,
         enabled: bool,
     ) -> Result<Option<modlab_core::game_adapter::EnabledChange>, String> {
-        instance::enabled_change(source, enabled)
+        let recorded = install::recorded_files(data_root, mod_id);
+        instance::enabled_change(source, &recorded, enabled)
     }
 }
 
@@ -247,6 +263,33 @@ mod tests {
     #[test]
     fn adapter_id_is_stable() {
         assert_eq!(MinecraftAdapter.id(), "minecraft");
+    }
+
+    #[test]
+    fn minecraft_keeps_its_archives_whatever_the_state_of_the_line() {
+        // The installed file is a hard link to the archive (a copy when the instance
+        // is on another disk), or a jar extracted from it.
+        assert!(!MinecraftAdapter.archive_unneeded_once_installed());
+    }
+
+    #[test]
+    fn a_jar_is_live_only_under_its_jar_name_and_a_pack_has_no_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("a.jar");
+        std::fs::write(&live, b"x").unwrap();
+        let off = dir.path().join("b.jar.disabled");
+        std::fs::write(&off, b"x").unwrap();
+        let root = dir.path();
+        assert_eq!(MinecraftAdapter.live_on_disk(root, 1, &live), Some(true));
+        assert_eq!(MinecraftAdapter.live_on_disk(root, 1, &off), Some(false));
+        assert_eq!(
+            MinecraftAdapter.live_on_disk(root, 1, &dir.path().join("gone.jar")),
+            None
+        );
+        assert_eq!(
+            MinecraftAdapter.live_on_disk(root, 1, &dir.path().join("p.zip")),
+            None
+        );
     }
 
     #[test]

@@ -177,6 +177,13 @@ impl GameAdapter for SkyrimAdapter {
         ))
     }
 
+    /// Skyrim installs by extracting the archive into `mods/<id>`: the played
+    /// files are a separate copy, so the archive can go to the trash once the
+    /// mod is installed (« Libérer de l'espace »).
+    fn archive_unneeded_once_installed(&self) -> bool {
+        true
+    }
+
     fn virtual_rows(
         &self,
         rows: &[modlab_core::loadout::LoadoutEntryRow],
@@ -380,6 +387,11 @@ mod tests {
     #[test]
     fn adapter_id_is_stable() {
         assert_eq!(SkyrimAdapter.id(), "skyrimse");
+    }
+
+    #[test]
+    fn skyrim_extracts_so_its_archive_is_not_needed_once_installed() {
+        assert!(SkyrimAdapter.archive_unneeded_once_installed());
     }
 
     #[test]

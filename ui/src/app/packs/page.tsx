@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { installPack, uninstallMod, type PackLine } from "../../api";
+import { deleteMod, installPack, modOtherBranches, uninstallMod, type PackLine } from "../../api";
 import { PackLinesTable } from "../../components/Features/Minecraft/PackLinesTable";
 import { useMinecraftPacks } from "../../hooks/useMinecraftPacks";
 import { Ico } from "../../Ico";
@@ -9,7 +9,8 @@ import { Ico } from "../../Ico";
  * ModLab downloaded (installed by itself when their content was recognised, or
  * waiting for « Installer ») merged by the Core with the files really in
  * `resourcepacks/` and `shaderpacks/`. Installer and Désinstaller are the
- * only actions here; enabling a pack is not handled yet.
+ * actions here, plus Supprimer in a right-click menu (the Mods list's own
+ * action); enabling a pack is not handled: the game chooses its packs.
  */
 export default function PacksPage({ loadoutId }: { loadoutId: number | null }) {
   const { lines, error, reload } = useMinecraftPacks(loadoutId);
@@ -64,6 +65,12 @@ export default function PacksPage({ loadoutId }: { loadoutId: number | null }) {
         busyIds={busyIds}
         onInstall={(line) => void run(line, installPack)}
         onUninstall={(line) => void run(line, uninstallMod)}
+        onDelete={(line) => void run(line, deleteMod)}
+        otherBranchesOf={(line) =>
+          line.modId != null && loadoutId != null
+            ? modOtherBranches(line.modId, loadoutId)
+            : Promise.resolve([])
+        }
       />
     </>
   );

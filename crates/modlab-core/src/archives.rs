@@ -43,8 +43,8 @@ pub use known::{decide_before_download, find_known, KnownArchive, PreDownload};
 pub use reconcile::{run_pass, Control, MergedPair, Report};
 pub(crate) use verify::in_sql_transaction;
 pub use verify::{
-    compute_hash, compute_hash_until, finish_verification, plan_verification, trash_duplicate_file,
-    verify, Hashed, RetiredLine, TrashOutcome, Verdict, VerifyJob,
+    compute_hash, compute_hash_until, finish_verification, plan_verification, retire_second_line,
+    trash_duplicate_file, verify, Hashed, RetiredLine, TrashOutcome, Verdict, VerifyJob,
 };
 
 /// Where an archive stands. Stored as text; a value outside this list is
@@ -159,7 +159,7 @@ fn file_name_of(path: &str) -> String {
 }
 
 /// Size of a regular file on disk, `None` when there is none.
-fn disk_size(path: &Path) -> Option<i64> {
+pub(crate) fn disk_size(path: &Path) -> Option<i64> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -530,6 +530,17 @@ pub fn for_mod(core: &Core, mod_id: i64) -> Result<Option<Archive>> {
         .map_err(CoreError::from)
 }
 
+/// Every archive row in one state, oldest first.
+pub(crate) fn in_state(core: &Core, state: ArchiveState) -> Result<Vec<Archive>> {
+    let mut stmt = core.db.prepare(&format!(
+        "SELECT {COLUMNS} FROM archive WHERE state = ?1 ORDER BY id"
+    ))?;
+    let rows = stmt
+        .query_map([state.as_str()], read_archive)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// The archive that holds this content, `None` when no row has the hash.
 pub fn find_by_hash(core: &Core, hash: &str) -> Result<Option<Archive>> {
     core.db
@@ -667,6 +678,24 @@ pub fn problem_flags(core: &Core) -> Result<HashMap<i64, ArchiveState>> {
         .collect())
 }
 
+/// The INSTALLED lines whose archive is not there to go back to: its state is
+/// `trashed` (set aside by « Libérer de l'espace » or by another instance's
+/// Supprimer), `missing` or `incomplete`. The mod works, so the table shows
+/// nothing alarming ([`problem_flags`] only flags archived lines); this is only
+/// what Désinstaller reads to warn first, because the line then goes back to
+/// an archive that has to be downloaded again.
+pub fn archive_gone_mods(core: &Core) -> Result<HashSet<i64>> {
+    let mut stmt = core.db.prepare(
+        "SELECT mod_.id FROM mod_ JOIN archive ON archive.id = mod_.archive_id \
+         WHERE mod_.status = 'installed' \
+           AND archive.state IN ('incomplete', 'missing', 'trashed')",
+    )?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(ids)
+}
+
 /// Start-up: `hashing` is a transient state, so a row still in it was left
 /// by a verification the app did not finish (closed, crashed). Each goes back
 /// to what the disk says (`ready` with no hash, or `missing`) and the
@@ -798,6 +827,50 @@ pub fn untrash_archive(core: &Core, archive_id: i64, previous: ArchiveState) -> 
         (previous.as_str(), archive_id),
     )?;
     Ok(())
+}
+
+/// True while any archive is being verified (state `hashing`): its file has
+/// just landed and a hash is being computed. The rollback of that step puts
+/// a file back from the internal trash, so the trash must not be emptied.
+pub fn any_verifying(core: &Core) -> Result<bool> {
+    let any: bool = core.db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM archive WHERE state = 'hashing')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(any)
+}
+
+/// The internal trash no longer holds these items (sent to the Windows
+/// recycle bin, or deleted on request): every `trashed` archive whose
+/// `trashed_to` is one of them forgets the location. The state stays
+/// `trashed`: the row, its hash and the place the file came from are kept,
+/// the file can be downloaded again. `gone` holds [`path_key`]s. Returns how
+/// many rows changed. Never touches the disk.
+pub fn forget_trash_locations(core: &Core, gone: &HashSet<String>) -> Result<usize> {
+    if gone.is_empty() {
+        return Ok(0);
+    }
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = core.db.prepare(
+            "SELECT id, trashed_to FROM archive \
+             WHERE state = 'trashed' AND trashed_to IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut changed = 0;
+    for (id, to) in rows {
+        if gone.contains(&path_key(Path::new(&to))) {
+            changed += core.db.execute(
+                "UPDATE archive SET trashed_to = NULL WHERE id = ?1 AND state = 'trashed'",
+                [id],
+            )?;
+        }
+    }
+    Ok(changed)
 }
 
 /// What the start-up pass did.

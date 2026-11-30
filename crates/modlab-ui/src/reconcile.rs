@@ -21,7 +21,18 @@ const STOP_WAIT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct ReconcileTask {
     stop: AtomicBool,
+    /// True while the pass is between its start and its end (it also waits
+    /// there during a game). Emptying the trash is refused meanwhile: the pass
+    /// moves duplicates to the trash and may need one back.
+    running: AtomicBool,
     done: Mutex<Option<Receiver<()>>>,
+}
+
+impl ReconcileTask {
+    /// Is the background pass over the archives still going?
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
 }
 
 /// Run the pass on its own thread, at low priority. Called once, when the app
@@ -32,16 +43,25 @@ pub fn start(app: &AppHandle) {
         if let Ok(mut slot) = task.done.lock() {
             *slot = Some(done);
         }
+        // Raised before the thread exists: no gap in which a caller sees « idle ».
+        task.running.store(true, Ordering::SeqCst);
     }
     let app = app.clone();
+    let for_thread = app.clone();
     let spawned = std::thread::Builder::new()
         .name("archives-reconcile".to_string())
         .spawn(move || {
-            run(&app);
+            run(&for_thread);
+            if let Some(task) = for_thread.try_state::<ReconcileTask>() {
+                task.running.store(false, Ordering::SeqCst);
+            }
             let _ = finished.send(());
         });
     if let Err(e) = spawned {
         eprintln!("[archives] passe de fond non démarrée : {e}");
+        if let Some(task) = app.try_state::<ReconcileTask>() {
+            task.running.store(false, Ordering::SeqCst);
+        }
     }
 }
 
