@@ -95,6 +95,11 @@ export function useInstanceSpace(params: UseInstanceSpaceParams) {
   const [branchOpen, setBranchOpen] = useState(false);
   const [mo2Open, setMo2Open] = useState(false);
   const [running, setRunning] = useState(false);
+  /** « Arrêter » was clicked: the confirmation is open. */
+  const [stopAsked, setStopAsked] = useState(false);
+  useEffect(() => {
+    if (!running) setStopAsked(false);
+  }, [running]);
   const [testLaunchBusy, setTestLaunchBusy] = useState(false);
   const [launchNotice, setLaunchNotice] = useState<LaunchNotice | null>(null);
   const [gameLog, setGameLog] = useState<GameLogChunk[]>([]);
@@ -485,19 +490,25 @@ export function useInstanceSpace(params: UseInstanceSpaceParams) {
     }
   }
 
+  /** Closes the game ModLab started (after the human confirmed). */
+  async function stopGame() {
+    try {
+      const stop = await stopGameSession();
+      if (stop.message) setToast(stop.message);
+      else if (stop.alreadyStopped) {
+        setRunning(false);
+        setToast("Aucune partie en cours.");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
   async function play() {
     if (!activeLoadout) return;
     if (running) {
-      try {
-        const stop = await stopGameSession();
-        if (stop.message) setToast(stop.message);
-        else if (stop.alreadyStopped) {
-          setRunning(false);
-          setToast("Aucune partie en cours.");
-        }
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-      }
+      // Unsaved progress would be lost: ask first (every game).
+      setStopAsked(true);
       return;
     }
     const gameId = activeGame?.id;
@@ -611,6 +622,9 @@ export function useInstanceSpace(params: UseInstanceSpaceParams) {
     createInstance,
     createInstanceBranch,
     play,
+    stopAsked,
+    setStopAsked,
+    stopGame,
     testLaunch,
     doSnapshot,
     doRollback,

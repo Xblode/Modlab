@@ -363,29 +363,12 @@ pub(crate) fn release_old_root_at_start(
 mod tests {
     use super::*;
     use modlab_core::Core;
-    use std::collections::HashSet;
+
     use std::fs;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
 
     /// A state over a real data root in a temporary folder.
     fn state(data: &Path) -> AppState {
-        AppState {
-            core: Mutex::new(modlab_core::open_at(data).unwrap()),
-            data_root: data.to_path_buf(),
-            game_running: AtomicBool::new(false),
-            session_stop: AtomicBool::new(false),
-            minecraft_pid: Mutex::new(None),
-            active_session_loadout: Mutex::new(None),
-            active_game: Mutex::new(None),
-            active_loadout: Mutex::new(None),
-            in_flight: Mutex::new(Vec::new()),
-            browser_page: Mutex::new(None),
-            pending_origins: Mutex::new(Vec::new()),
-            last_session: Mutex::new(None),
-            busy_mods: Mutex::new(HashSet::new()),
-            msa_pending: Mutex::new(None),
-        }
+        AppState::for_tests(modlab_core::open_at(data).unwrap(), data.to_path_buf())
     }
 
     fn same_disk() -> TransferOps<'static> {
@@ -474,10 +457,10 @@ mod tests {
         assert!(fx.run(false).is_err());
         drop(claim);
         // A game.
-        fx.state.game_running.store(true, Ordering::SeqCst);
+        let game = fx.state.session.begin("game", 1, 1).unwrap();
         let err = fx.run(false).err().unwrap();
         assert!(err.contains("partie"), "{err}");
-        fx.state.game_running.store(false, Ordering::SeqCst);
+        drop(game);
         // A transfer.
         fx.state
             .in_flight

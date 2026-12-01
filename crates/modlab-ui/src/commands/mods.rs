@@ -41,7 +41,7 @@ use tauri::{Emitter, Manager, State};
 
 /// Activer / Désactiver. Same Core orchestration for every game
 /// (`mod_lifecycle::set_enabled`); the host keeps what only it knows: the
-/// mod's busy claim, a running Minecraft session, and the SKSE copy in the
+/// mod's busy claim, a running game on this instance, and the SKSE copy in the
 /// game folder (guard → Core → commit).
 #[tauri::command]
 pub(crate) fn set_mod_enabled(
@@ -62,8 +62,8 @@ pub(crate) fn run_set_enabled(
 ) -> Result<Vec<ModRowDto>, String> {
     let _busy = state.claim_mod(mod_id)?;
     let core = state.core.lock().map_err(|e| e.to_string())?;
-    // Renaming a jar under a running JVM fails on Windows; refuse early.
-    refuse_during_minecraft_session(&core, state, loadout_id, "activés ou désactivés")?;
+    // A running game holds its files; refuse early.
+    refuse_during_session(&core, state, loadout_id, "activés ou désactivés")?;
     // Disk under RAII guard; commit only after the Core succeeds so a failed
     // set_enabled never leaves the install root out of sync.
     let mut guard = sync_engine_mod_direct_install(&core, state, loadout_id, mod_id, enabled)?;
@@ -339,7 +339,7 @@ pub(crate) async fn delete_mod(
 }
 
 /// The body of `delete_mod`, without the Tauri wrapper. The host keeps what
-/// only it knows: the mod's busy claim, a running Minecraft session, and the
+/// only it knows: the mod's busy claim, a running game on this instance, and the
 /// SKSE copy in the game folder (taken out before the Core moves the mod's
 /// folder, put back if the Core fails).
 pub(crate) fn run_delete(
@@ -349,7 +349,7 @@ pub(crate) fn run_delete(
 ) -> Result<Vec<ModRowDto>, String> {
     let _busy = state.claim_mod(mod_id)?;
     let core = state.core.lock().map_err(|e| e.to_string())?;
-    refuse_during_minecraft_session(&core, state, loadout_id, "supprimés")?;
+    refuse_during_session(&core, state, loadout_id, "supprimés")?;
     // Another branch that still lists the mod keeps it installed: only this
     // branch's entry goes, so SKSE's copy in the game folder must stay.
     let shared = !modlab_core::mod_lifecycle::branches_also_listing(&core, loadout_id, mod_id)
@@ -382,52 +382,22 @@ pub(crate) fn mod_other_branches(
         .map_err(|e| e.to_string())
 }
 
-/// True while a Minecraft session runs on the instance `loadout_id` belongs
-/// to: another game's session, or another instance's, does not count. When
-/// the session's branch is not known yet (the very start of a launch), a
-/// Minecraft branch is treated as concerned: refusing is the safe side.
-pub(crate) fn minecraft_session_on(
-    core: &Core,
-    state: &AppState,
-    loadout_id: i64,
-) -> Result<bool, String> {
-    if !state.game_running.load(Ordering::SeqCst) {
-        return Ok(false);
-    }
-    let session = state
-        .active_session_loadout
-        .lock()
-        .map_err(|e| e.to_string())
-        .map(|slot| *slot)?;
-    let loadouts = loadout::list(core).map_err(|e| e.to_string())?;
-    let Some(target) = loadouts
-        .iter()
-        .find(|l| l.id == loadout_id && l.game_id == MinecraftAdapter.id())
-    else {
-        return Ok(false);
-    };
-    Ok(match session {
-        None => true,
-        Some(running) => loadouts
-            .iter()
-            .any(|l| l.id == running && l.instance_id == target.instance_id),
-    })
-}
-
-/// Minecraft holds its jars open while a session runs: moving them then
-/// fails or corrupts the run. Only the running game's instance is concerned.
-fn refuse_during_minecraft_session(
+/// A running game holds its files open (a Minecraft JVM its jars, Skyrim its
+/// virtual file view): Désinstaller, Supprimer and Activer/Désactiver are
+/// refused for a mod of the instance being played, whatever the game. Installer
+/// is not (it is picked up at the next launch), and another instance is free.
+/// The rule itself is the Core's (`Session::refuse_if_session_on`).
+fn refuse_during_session(
     core: &Core,
     state: &AppState,
     loadout_id: i64,
     what: &str,
 ) -> Result<(), String> {
-    if minecraft_session_on(core, state, loadout_id)? {
-        return Err(format!(
-            "Une partie est en cours : les mods ne peuvent pas être {what} avant sa fin."
-        ));
-    }
-    Ok(())
+    state.session.refuse_if_session_on(
+        core,
+        loadout_id,
+        &format!("les mods ne peuvent pas être {what} avant sa fin."),
+    )
 }
 
 /// Désinstaller: back to the archive. The installed files go to the data
@@ -458,7 +428,7 @@ pub(crate) fn run_uninstall(
 ) -> Result<Vec<ModRowDto>, String> {
     let _busy = state.claim_mod(mod_id)?;
     let core = state.core.lock().map_err(|e| e.to_string())?;
-    refuse_during_minecraft_session(&core, state, loadout_id, "désinstallés")?;
+    refuse_during_session(&core, state, loadout_id, "désinstallés")?;
     // Before the SKSE guard touches the game folder.
     modlab_core::mod_lifecycle::refuse_if_shared(&core, loadout_id, mod_id)
         .map_err(|e| e.to_string())?;
@@ -582,7 +552,7 @@ pub(crate) async fn install_archived_mod(
 /// Where Skyrim's executable is stays a launch-code lookup; the Skyrim crate
 /// only receives the path.
 fn fomod_branch(core: &Core, loadout_id: i64) -> Result<fomod_wizard::Branch, String> {
-    let exe = super::launch::skyrim_install_paths(core).map(|(_, exe)| exe);
+    let exe = super::launch_skyrim::skyrim_install_paths(core).map(|(_, exe)| exe);
     fomod_wizard::Branch::read(core, loadout_id, exe.as_deref())
 }
 
@@ -794,22 +764,7 @@ mod tests {
     }
 
     fn test_state(core: Core, data_root: PathBuf) -> AppState {
-        AppState {
-            core: Mutex::new(core),
-            data_root,
-            game_running: AtomicBool::new(false),
-            session_stop: AtomicBool::new(false),
-            minecraft_pid: Mutex::new(None),
-            active_session_loadout: Mutex::new(None),
-            active_game: Mutex::new(None),
-            active_loadout: Mutex::new(None),
-            in_flight: Mutex::new(Vec::new()),
-            browser_page: Mutex::new(None),
-            pending_origins: Mutex::new(Vec::new()),
-            last_session: Mutex::new(None),
-            busy_mods: Mutex::new(std::collections::HashSet::new()),
-            msa_pending: Mutex::new(None),
-        }
+        AppState::for_tests(core, data_root)
     }
 
     #[test]
@@ -1107,7 +1062,7 @@ mod tests {
         let rows = loadout::entries(&core, loadout_id).unwrap();
         let engine_id = rows.iter().find(|r| r.name == "SKSE64").unwrap().mod_id;
         let state = test_state(core, data_root.clone());
-        state.game_running.store(true, Ordering::SeqCst);
+        let _game = state.session.begin("game", loadout_id, 1).unwrap();
         let core = state.core.lock().unwrap();
 
         let err = match sync_engine_mod_direct_install(&core, &state, loadout_id, engine_id, true) {

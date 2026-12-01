@@ -11,6 +11,7 @@ pub mod fomod;
 pub mod fomod_wizard;
 pub mod graphics;
 pub mod installer;
+pub mod launch;
 pub mod mo2;
 pub mod plugins;
 pub mod saves;
@@ -189,6 +190,77 @@ impl GameAdapter for SkyrimAdapter {
         rows: &[modlab_core::loadout::LoadoutEntryRow],
     ) -> Vec<modlab_core::loadout::LoadoutEntryRow> {
         engine::virtual_rows(rows)
+    }
+
+    // ----- Graphics settings (lot E4) -----
+
+    fn read_graphics(
+        &self,
+        ctx: &modlab_core::game_adapter::GraphicsContext<'_>,
+    ) -> Result<Option<modlab_core::game_adapter::GraphicsSettings>, String> {
+        graphics::read_map(ctx).map(Some)
+    }
+
+    fn write_graphics(
+        &self,
+        ctx: &modlab_core::game_adapter::GraphicsContext<'_>,
+        settings: &modlab_core::game_adapter::GraphicsSettings,
+    ) -> Result<modlab_core::game_adapter::GraphicsSettings, String> {
+        graphics::write_map(ctx, settings)
+    }
+
+    // ----- Launch contract (lot E3) -----
+
+    #[cfg(windows)]
+    fn prepare_launch(
+        &self,
+        ctx: &modlab_core::game_adapter::LaunchContext<'_>,
+    ) -> Result<Box<dyn modlab_core::game_adapter::PreparedLaunch>, String> {
+        launch::prepare(ctx)
+    }
+
+    #[cfg(windows)]
+    fn start_launch(
+        &self,
+        prepared: Box<dyn modlab_core::game_adapter::PreparedLaunch>,
+    ) -> Result<Box<dyn modlab_core::game_adapter::RunningGame>, String> {
+        launch::start(prepared)
+    }
+
+    #[cfg(windows)]
+    fn follow_launch(
+        &self,
+        running: &mut dyn modlab_core::game_adapter::RunningGame,
+        stop: &std::sync::atomic::AtomicBool,
+        _on_log: &mut dyn FnMut(&modlab_core::game_adapter::LogChunk),
+    ) -> Result<modlab_core::game_adapter::LaunchOutcome, String> {
+        launch::follow(running, stop, &mut |_| {})
+    }
+
+    #[cfg(windows)]
+    fn follow_launch_tracking(
+        &self,
+        running: &mut dyn modlab_core::game_adapter::RunningGame,
+        stop: &std::sync::atomic::AtomicBool,
+        _on_log: &mut dyn FnMut(&modlab_core::game_adapter::LogChunk),
+        on_pids: &mut dyn FnMut(&[u32]),
+    ) -> Result<modlab_core::game_adapter::LaunchOutcome, String> {
+        launch::follow(running, stop, on_pids)
+    }
+
+    #[cfg(windows)]
+    fn stop_launch(&self, pids: &[u32]) -> Vec<String> {
+        launch::stop(pids)
+    }
+
+    #[cfg(windows)]
+    fn finish_launch(
+        &self,
+        running: Box<dyn modlab_core::game_adapter::RunningGame>,
+        outcome: modlab_core::game_adapter::LaunchOutcome,
+        loadout_id: i64,
+    ) -> modlab_core::session::SessionReport {
+        launch::finish(running, outcome, loadout_id)
     }
 
     fn resolve_dependencies(

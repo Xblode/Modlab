@@ -26,7 +26,7 @@ import { CommandPalette, type PaletteItem } from "./components/Features/CommandP
 import { CreateLoadoutDialog } from "./components/Features/LoadoutDialogs/CreateLoadoutDialog";
 import { CreateBranchDialog } from "./components/Features/LoadoutDialogs/CreateBranchDialog";
 import { Mo2ImportDialog } from "./components/Features/LoadoutDialogs/Mo2ImportDialog";
-import { Button, Toast } from "./components/ui";
+import { Button, ConfirmDialog, Toast } from "./components/ui";
 import { BranchHeader } from "./components/Features/Instance/BranchHeader";
 import { ShellToolbar } from "./components/Features/Instance/ShellToolbar";
 import { ShellMainContent } from "./shell/ShellMainContent";
@@ -572,6 +572,16 @@ export default function App() {
             <Toast icon="alert" style={{ bottom: 80 }}>
               {session.error}
             </Toast>
+          ) : null}
+          {instance.stopAsked && instance.running ? (
+            <ConfirmDialog
+              title="Arrêter la partie"
+              body="Les progrès non sauvegardés seront perdus."
+              confirmLabel="Arrêter"
+              danger
+              onConfirm={instance.stopGame}
+              onClose={() => instance.setStopAsked(false)}
+            />
           ) : null}
           {instance.createOpen && session.activeGame ? (
             <CreateLoadoutDialog

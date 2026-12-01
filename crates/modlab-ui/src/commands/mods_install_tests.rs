@@ -18,22 +18,7 @@ struct Env {
 
 fn env() -> Env {
     let data = tempfile::tempdir().unwrap();
-    let state = AppState {
-        core: Mutex::new(Core::open_in_memory().unwrap()),
-        data_root: data.path().to_path_buf(),
-        game_running: AtomicBool::new(false),
-        session_stop: AtomicBool::new(false),
-        minecraft_pid: Mutex::new(None),
-        active_session_loadout: Mutex::new(None),
-        active_game: Mutex::new(None),
-        active_loadout: Mutex::new(None),
-        in_flight: Mutex::new(Vec::new()),
-        browser_page: Mutex::new(None),
-        pending_origins: Mutex::new(Vec::new()),
-        last_session: Mutex::new(None),
-        busy_mods: Mutex::new(std::collections::HashSet::new()),
-        msa_pending: Mutex::new(None),
-    };
+    let state = AppState::for_tests(Core::open_in_memory().unwrap(), data.path().to_path_buf());
     Env { data, state }
 }
 
@@ -58,6 +43,15 @@ impl Env {
 
     fn minecraft(&self) -> i64 {
         self.minecraft_named("Pack")
+    }
+
+    /// A game session on `loadout_id`, held until the guard is dropped.
+    fn play(&self, loadout_id: i64) -> modlab_core::session::SessionGuard<'_> {
+        let core = self.state.core.lock().unwrap();
+        self.state
+            .session
+            .begin_for_loadout(&core, loadout_id)
+            .unwrap()
     }
 
     fn minecraft_named(&self, name: &str) -> i64 {
@@ -852,7 +846,7 @@ fn c2_a_running_minecraft_session_blocks_uninstall_and_delete() {
     env.install(mod_id, loadout_id, &archive, &[], false)
         .unwrap();
     let installed = env.source_of(loadout_id, mod_id);
-    env.state.game_running.store(true, Ordering::SeqCst);
+    let game = env.play(loadout_id);
 
     let uninstall = run_uninstall(&env.state, mod_id, loadout_id).unwrap_err();
     let delete = run_delete(&env.state, mod_id, loadout_id).unwrap_err();
@@ -865,11 +859,11 @@ fn c2_a_running_minecraft_session_blocks_uninstall_and_delete() {
     // The claims of the refused calls were released.
     drop(env.state.claim_mod(mod_id).unwrap());
 
-    // Skyrim, to be discussed: unchanged, not refused here.
+    // Another instance (Skyrim) is free during the Minecraft game.
     let skyrim = env.skyrim();
     let other = env.archived(skyrim, "mod.zip", |path| write_placeholder(path));
     run_delete(&env.state, other, skyrim).unwrap();
-    env.state.game_running.store(false, Ordering::SeqCst);
+    drop(game);
     run_uninstall(&env.state, mod_id, loadout_id).unwrap();
     assert!(!installed.exists());
 }
@@ -1005,9 +999,9 @@ fn c2b_set_enabled_is_refused_when_busy_running_or_not_installed() {
     drop(claim);
     assert!(busy.contains("opération en cours"), "{busy}");
 
-    env.state.game_running.store(true, Ordering::SeqCst);
+    let game = env.play(loadout_id);
     let running = run_set_enabled(&env.state, loadout_id, mod_id, false).unwrap_err();
-    env.state.game_running.store(false, Ordering::SeqCst);
+    drop(game);
     assert!(running.contains("Une partie est en cours"), "{running}");
 
     assert!(installed.is_file(), "nothing moved");
@@ -1027,8 +1021,7 @@ fn c3_a_running_skyrim_session_does_not_block_minecraft_mods() {
     let archive = env.root().join("downloads").join("iris.jar");
     env.install(mod_id, loadout_id, &archive, &[], false)
         .unwrap();
-    env.state.game_running.store(true, Ordering::SeqCst);
-    *env.state.active_session_loadout.lock().unwrap() = Some(skyrim);
+    let _game = env.play(skyrim);
 
     run_set_enabled(&env.state, loadout_id, mod_id, false).unwrap();
     run_set_enabled(&env.state, loadout_id, mod_id, true).unwrap();
@@ -1049,8 +1042,7 @@ fn c3_a_running_minecraft_session_blocks_its_own_instance_mods() {
         .unwrap();
     let installed = env.source_of(loadout_id, mod_id);
     let flag_before = enabled_of(&env, loadout_id, mod_id);
-    env.state.game_running.store(true, Ordering::SeqCst);
-    *env.state.active_session_loadout.lock().unwrap() = Some(loadout_id);
+    let game = env.play(loadout_id);
 
     let uninstall = run_uninstall(&env.state, mod_id, loadout_id).unwrap_err();
     let delete = run_delete(&env.state, mod_id, loadout_id).unwrap_err();
@@ -1064,7 +1056,7 @@ fn c3_a_running_minecraft_session_blocks_its_own_instance_mods() {
     assert_eq!(enabled_of(&env, loadout_id, mod_id), flag_before);
     assert!(env.trash().is_empty());
 
-    env.state.game_running.store(false, Ordering::SeqCst);
+    drop(game);
     run_set_enabled(&env.state, loadout_id, mod_id, false).unwrap();
 }
 
@@ -1077,12 +1069,12 @@ fn c3_installing_a_minecraft_mod_is_allowed_during_a_session() {
     let loadout_id = env.minecraft();
     let mod_id = env.archived(loadout_id, "iris.jar", |path| write_placeholder(path));
     let archive = env.root().join("downloads").join("iris.jar");
-    env.state.game_running.store(true, Ordering::SeqCst);
+    let game = env.play(loadout_id);
 
     env.install(mod_id, loadout_id, &archive, &[], false)
         .unwrap();
 
-    env.state.game_running.store(false, Ordering::SeqCst);
+    drop(game);
     assert_eq!(env.status(loadout_id, mod_id), loadout::STATUS_INSTALLED);
     assert!(env.source_of(loadout_id, mod_id).is_file());
 }
@@ -1134,21 +1126,21 @@ fn c3b_the_branch_change_renames_the_jar_and_a_running_game_defers_it() {
     }
 
     assert_eq!(
-        crate::commands::launch::run_sync_branch_files(&env.state, side),
+        crate::commands::launch_minecraft::run_sync_branch_files(&env.state, side),
         Ok(None)
     );
     assert!(disabled.is_file() && !jar.exists());
 
-    env.state.game_running.store(true, Ordering::SeqCst);
-    let notice = crate::commands::launch::run_sync_branch_files(&env.state, main)
+    let game = env.play(main);
+    let notice = crate::commands::launch_minecraft::run_sync_branch_files(&env.state, main)
         .unwrap()
         .expect("a message");
     assert!(notice.contains("prochain lancement"), "{notice}");
     assert!(disabled.is_file() && !jar.exists(), "nothing moved");
-    env.state.game_running.store(false, Ordering::SeqCst);
+    drop(game);
 
     assert_eq!(
-        crate::commands::launch::run_sync_branch_files(&env.state, main),
+        crate::commands::launch_minecraft::run_sync_branch_files(&env.state, main),
         Ok(None)
     );
     assert!(jar.is_file() && !disabled.exists());
@@ -1169,7 +1161,7 @@ fn c3b_a_jar_that_cannot_be_renamed_stops_the_launch_with_a_clear_message() {
     let in_the_way = jar.with_file_name("iris.jar.disabled");
     fs::write(&in_the_way, b"in the way").unwrap();
 
-    let notice = crate::commands::launch::run_sync_branch_files(&env.state, side)
+    let notice = crate::commands::launch_minecraft::run_sync_branch_files(&env.state, side)
         .unwrap()
         .expect("a message");
     assert!(
@@ -1178,13 +1170,148 @@ fn c3b_a_jar_that_cannot_be_renamed_stops_the_launch_with_a_clear_message() {
     );
     assert!(jar.is_file(), "the jar stays as it was");
 
-    let Err(refused) =
-        crate::commands::launch::prepare_minecraft_launch(&env.state, side, "Player")
-    else {
+    let Err(refused) = crate::commands::launch_minecraft::prepare_minecraft(
+        &env.state,
+        side,
+        Some("Player"),
+        false,
+    ) else {
         panic!("the launch must be refused");
     };
     assert!(refused.contains("Lancement annulé"), "{refused}");
     assert!(refused.contains("iris"), "{refused}");
     assert!(jar.is_file());
     assert_eq!(fs::read(&in_the_way).unwrap(), b"in the way");
+}
+
+// ------------------------------------------- lot E1: what a game session blocks
+
+/// Lot E decision: a running game (Skyrim here, as for Minecraft) refuses
+/// Activer/Désactiver, Désinstaller and Supprimer of a mod of ITS OWN instance
+/// (any branch of it), and nothing moves. Installer stays allowed, and another
+/// instance is not blocked.
+#[test]
+fn a_running_skyrim_session_blocks_the_mods_of_its_own_instance_only() {
+    let env = env();
+    let loadout_id = env.skyrim();
+    let mod_id = env.archived(loadout_id, "mod.zip", write_placeholder);
+    let content = env.staging(mod_id);
+    write_tree(&content, &[("meshes/a.nif", "mesh")]);
+    env.install(mod_id, loadout_id, &content, &[], false)
+        .unwrap();
+    let flag_before = enabled_of(&env, loadout_id, mod_id);
+    // Another Skyrim instance, with its own installed mod.
+    let other = {
+        let core = env.state.core.lock().unwrap();
+        loadout::create(&core, SkyrimAdapter.id(), "Other")
+            .unwrap()
+            .id
+    };
+    let other_mod = env.archived(other, "other.zip", write_placeholder);
+    let other_content = env.staging(other_mod);
+    write_tree(&other_content, &[("meshes/b.nif", "mesh")]);
+    env.install(other_mod, other, &other_content, &[], false)
+        .unwrap();
+    // A second archived mod of the played instance, to install during the game.
+    let late_mod = env.archived(loadout_id, "late.zip", write_placeholder);
+    let late_content = env.staging(late_mod);
+    write_tree(&late_content, &[("meshes/c.nif", "mesh")]);
+
+    let game = env.play(loadout_id);
+
+    let toggle = run_set_enabled(&env.state, loadout_id, mod_id, true).unwrap_err();
+    let uninstall = run_uninstall(&env.state, mod_id, loadout_id).unwrap_err();
+    let delete = run_delete(&env.state, mod_id, loadout_id).unwrap_err();
+    for err in [&toggle, &uninstall, &delete] {
+        assert!(err.starts_with("Une partie est en cours : "), "{err}");
+    }
+    assert_eq!(env.status(loadout_id, mod_id), loadout::STATUS_INSTALLED);
+    assert_eq!(enabled_of(&env, loadout_id, mod_id), flag_before);
+    assert!(env.trash().is_empty(), "nothing moved");
+    // The claims of the refused calls were released.
+    drop(env.state.claim_mod(mod_id).unwrap());
+
+    // Installer is allowed on the played instance.
+    env.install(late_mod, loadout_id, &late_content, &[], false)
+        .unwrap();
+    assert_eq!(env.status(loadout_id, late_mod), loadout::STATUS_INSTALLED);
+
+    // Another instance is free: the same three calls go through.
+    run_set_enabled(&env.state, other, other_mod, true).unwrap();
+    run_uninstall(&env.state, other_mod, other).unwrap();
+    assert_eq!(env.status(other, other_mod), loadout::STATUS_ARCHIVED);
+    run_delete(&env.state, other_mod, other).unwrap();
+
+    // The game ends: the played instance is free again.
+    drop(game);
+    run_set_enabled(&env.state, loadout_id, mod_id, true).unwrap();
+    run_uninstall(&env.state, mod_id, loadout_id).unwrap();
+    assert_eq!(env.status(loadout_id, mod_id), loadout::STATUS_ARCHIVED);
+    assert!(env.trash_holds("a.nif"));
+    run_delete(&env.state, mod_id, loadout_id).unwrap();
+}
+
+/// A session on a branch refuses the mods of every branch of its instance.
+#[test]
+fn a_running_session_blocks_a_sibling_branch_of_the_same_instance() {
+    let env = env();
+    let (main, side, mod_id, _jar) = two_branches_with_a_jar(&env);
+    let game = env.play(main);
+    let toggle = run_set_enabled(&env.state, side, mod_id, false).unwrap_err();
+    assert!(toggle.starts_with("Une partie est en cours : "), "{toggle}");
+    drop(game);
+    run_set_enabled(&env.state, side, mod_id, false).unwrap();
+}
+
+/// The SKSE files sit in the game folder every Skyrim instance shares: while
+/// a game runs, Activer, Désinstaller and Supprimer of the engine mod are
+/// refused with the SKSE sentence even when the game runs on ANOTHER
+/// instance (the instance rule alone would let them through); nothing moves.
+/// On the played instance the common rule answers first (same refusal).
+#[test]
+fn a_running_session_blocks_the_skse_mod_whatever_the_instance() {
+    let env = env();
+    let played = env.skyrim();
+    let loadout_id = {
+        let core = env.state.core.lock().unwrap();
+        loadout::create(&core, SkyrimAdapter.id(), "Other")
+            .unwrap()
+            .id
+    };
+    let mod_id = env.archived(loadout_id, "skse.zip", write_placeholder);
+    let content = env.staging(mod_id);
+    write_tree(
+        &content,
+        &[
+            ("skse64_loader.exe", "loader"),
+            ("skse64_1_6_1170.dll", "dll"),
+        ],
+    );
+    env.install(mod_id, loadout_id, &content, &[], false)
+        .unwrap();
+    let installed = env.source_of(loadout_id, mod_id);
+    let flag_before = enabled_of(&env, loadout_id, mod_id);
+    assert!(installed.join("skse64_loader.exe").is_file());
+    let game = env.play(played);
+
+    let toggle = run_set_enabled(&env.state, loadout_id, mod_id, false).unwrap_err();
+    let uninstall = run_uninstall(&env.state, mod_id, loadout_id).unwrap_err();
+    let delete = run_delete(&env.state, mod_id, loadout_id).unwrap_err();
+
+    for err in [&toggle, &uninstall, &delete] {
+        assert_eq!(
+            err,
+            "Une partie est en cours : SKSE ne peut pas être modifié avant sa fin."
+        );
+    }
+    assert!(
+        installed.join("skse64_loader.exe").is_file(),
+        "nothing moved"
+    );
+    assert_eq!(env.status(loadout_id, mod_id), loadout::STATUS_INSTALLED);
+    assert_eq!(enabled_of(&env, loadout_id, mod_id), flag_before);
+    assert!(env.trash().is_empty());
+
+    drop(game);
+    run_set_enabled(&env.state, loadout_id, mod_id, false).unwrap();
 }

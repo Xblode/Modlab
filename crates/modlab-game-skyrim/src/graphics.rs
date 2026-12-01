@@ -9,7 +9,7 @@
 //! so the previous file can be restored by hand if needed.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -137,7 +137,27 @@ pub fn backup_aside(data_root: &Path, prefs: &Path) -> io::Result<Option<PathBuf
 /// section, and any of these keys it doesn't already have) if needed. A
 /// field left `None` leaves that key's existing line untouched rather than
 /// removing it — this is a partial update, not a replace.
+///
+/// The write is atomic: the new text goes to a temporary file next to the
+/// target, which then replaces it by a rename. If anything fails, the old
+/// file is untouched and the temporary file (made by ModLab) is removed.
 pub fn write(path: &Path, new: &GraphicsSettings) -> io::Result<()> {
+    write_with(path, new, &|from, to| fs::rename(from, to))
+}
+
+/// Name of the temporary file written next to `path` before the rename.
+fn temp_sibling(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".modlab-tmp");
+    path.with_file_name(name)
+}
+
+/// [`write`] with the final rename given, so a test can make it fail.
+fn write_with(
+    path: &Path,
+    new: &GraphicsSettings,
+    rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let existing = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -197,7 +217,96 @@ pub fn write(path: &Path, new: &GraphicsSettings) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, out.join("\r\n") + "\r\n")
+    let tmp = temp_sibling(path);
+    let result = fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all((out.join("\r\n") + "\r\n").as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| rename(&tmp, path));
+    if result.is_err() {
+        // The temporary file is ModLab's own: the only thing it removes.
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn bad_key(key: &str) -> String {
+    format!("Réglage graphique inconnu : {key}")
+}
+
+/// Generic map (camelCase keys, `null` or absent = leave as is) to the typed
+/// settings. An unknown key or a value of the wrong type is refused.
+fn from_map(map: &modlab_core::game_adapter::GraphicsSettings) -> Result<GraphicsSettings, String> {
+    let mut s = GraphicsSettings::default();
+    for (key, value) in map {
+        if value.is_null() {
+            continue;
+        }
+        let number = || {
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("Valeur invalide pour {key}"))
+        };
+        let boolean = || {
+            value
+                .as_bool()
+                .ok_or_else(|| format!("Valeur invalide pour {key}"))
+        };
+        match key.as_str() {
+            "width" => s.width = Some(number()?),
+            "height" => s.height = Some(number()?),
+            "fullscreen" => s.fullscreen = Some(boolean()?),
+            "vsync" => s.vsync = Some(boolean()?),
+            "antialiasing" => s.antialiasing = Some(number()?),
+            "fxaa" => s.fxaa = Some(boolean()?),
+            other => return Err(bad_key(other)),
+        }
+    }
+    Ok(s)
+}
+
+/// Typed settings to the generic map: every key present, `null` when unset.
+fn to_map(s: &GraphicsSettings) -> modlab_core::game_adapter::GraphicsSettings {
+    use serde_json::{json, Value};
+    let opt = |v: Option<Value>| v.unwrap_or(Value::Null);
+    [
+        ("width", opt(s.width.map(|v| json!(v)))),
+        ("height", opt(s.height.map(|v| json!(v)))),
+        ("fullscreen", opt(s.fullscreen.map(|v| json!(v)))),
+        ("vsync", opt(s.vsync.map(|v| json!(v)))),
+        ("antialiasing", opt(s.antialiasing.map(|v| json!(v)))),
+        ("fxaa", opt(s.fxaa.map(|v| json!(v)))),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+const NO_FILE: &str = "SkyrimPrefs.ini introuvable — lance le jeu au moins une fois pour qu'il \
+                       le crée, ou renseigne son chemin dans Réglages → Jeux";
+
+/// The contract's read: the file's settings as a generic map.
+pub fn read_map(
+    ctx: &modlab_core::game_adapter::GraphicsContext<'_>,
+) -> Result<modlab_core::game_adapter::GraphicsSettings, String> {
+    let path = ctx.file.ok_or_else(|| NO_FILE.to_string())?;
+    read(path).map(|s| to_map(&s)).map_err(|e| e.to_string())
+}
+
+/// The contract's write: the previous file is set aside under the data root,
+/// then written atomically; returns what the file now says.
+pub fn write_map(
+    ctx: &modlab_core::game_adapter::GraphicsContext<'_>,
+    settings: &modlab_core::game_adapter::GraphicsSettings,
+) -> Result<modlab_core::game_adapter::GraphicsSettings, String> {
+    let path = ctx.file.ok_or_else(|| NO_FILE.to_string())?;
+    let typed = from_map(settings)?;
+    backup_aside(ctx.data_root, path)
+        .map_err(|e| format!("Impossible de sauvegarder SkyrimPrefs.ini : {e}"))?;
+    write(path, &typed).map_err(|e| e.to_string())?;
+    read_map(ctx)
 }
 
 #[cfg(test)]
@@ -321,5 +430,126 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    // ---- Lot E-0 characterization. ----
+
+    fn some_settings() -> GraphicsSettings {
+        GraphicsSettings {
+            width: Some(2560),
+            ..GraphicsSettings::default()
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn write_goes_through_a_temporary_that_replaces_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SkyrimPrefs.ini");
+        fs::write(&path, "[Display]\r\niSize W=1920\r\n").unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+
+        write_with(&path, &some_settings(), &|from, to| {
+            // At rename time the temporary holds the new text, the target
+            // still holds the old one.
+            seen.borrow_mut().push((
+                from.to_path_buf(),
+                fs::read_to_string(from).unwrap(),
+                fs::read_to_string(to).unwrap(),
+            ));
+            fs::rename(from, to)
+        })
+        .unwrap();
+
+        let seen = seen.into_inner();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, dir.path().join("SkyrimPrefs.ini.modlab-tmp"));
+        assert!(seen[0].1.contains("iSize W=2560"));
+        assert!(seen[0].2.contains("iSize W=1920"));
+        assert_eq!(names(dir.path()), ["SkyrimPrefs.ini"]);
+        assert!(fs::read_to_string(&path).unwrap().contains("iSize W=2560"));
+    }
+
+    #[test]
+    fn a_failing_rename_leaves_the_old_file_and_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SkyrimPrefs.ini");
+        let original = b"[Display]\r\niSize W=1920\r\n";
+        fs::write(&path, original).unwrap();
+
+        let result = write_with(&path, &some_settings(), &|_, _| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused"))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(names(dir.path()), ["SkyrimPrefs.ini"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_write_refused_by_the_file_system_leaves_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SkyrimPrefs.ini");
+        let original = b"[Display]\r\niSize W=1920\r\n";
+        fs::write(&path, original).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms.clone()).unwrap();
+
+        // Windows refuses to replace a read-only file by a rename.
+        let result = write(&path, &some_settings());
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&path, perms).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(names(dir.path()), ["SkyrimPrefs.ini"]);
+    }
+
+    #[test]
+    fn the_map_round_trips_and_refuses_what_it_does_not_know() {
+        use modlab_core::game_adapter::GraphicsContext;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SkyrimPrefs.ini");
+        fs::write(&path, "[Display]\r\nbFull Screen=1\r\n").unwrap();
+        let ctx = GraphicsContext {
+            file: Some(&path),
+            data_root: data.path(),
+        };
+
+        let before = read_map(&ctx).unwrap();
+        assert_eq!(before["fullscreen"], json!(true));
+        assert_eq!(before["width"], serde_json::Value::Null);
+
+        let mut change = modlab_core::game_adapter::GraphicsSettings::new();
+        change.insert("width".into(), json!(2560));
+        change.insert("fxaa".into(), serde_json::Value::Null);
+        let after = write_map(&ctx, &change).unwrap();
+        assert_eq!(after["width"], json!(2560));
+        assert_eq!(after["fullscreen"], json!(true), "untouched");
+        assert!(data.path().join("backup").join("prefs").is_dir());
+
+        for (key, value) in [("nope", json!(1)), ("width", json!("wide"))] {
+            let mut bad = modlab_core::game_adapter::GraphicsSettings::new();
+            bad.insert(key.into(), value);
+            assert!(write_map(&ctx, &bad).is_err(), "{key}");
+        }
+        let none = GraphicsContext {
+            file: None,
+            data_root: data.path(),
+        };
+        assert!(read_map(&none).unwrap_err().contains("introuvable"));
     }
 }

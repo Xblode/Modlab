@@ -289,29 +289,12 @@ mod tests {
     use super::*;
     use modlab_core::trash::{RecycleError, Refusal};
     use modlab_core::Core;
-    use std::collections::HashSet;
+
     use std::fs;
     use std::path::Path;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
 
     fn state(data: &Path) -> AppState {
-        AppState {
-            core: Mutex::new(Core::open_in_memory().unwrap()),
-            data_root: data.to_path_buf(),
-            game_running: AtomicBool::new(false),
-            session_stop: AtomicBool::new(false),
-            minecraft_pid: Mutex::new(None),
-            active_session_loadout: Mutex::new(None),
-            active_game: Mutex::new(None),
-            active_loadout: Mutex::new(None),
-            in_flight: Mutex::new(Vec::new()),
-            browser_page: Mutex::new(None),
-            pending_origins: Mutex::new(Vec::new()),
-            last_session: Mutex::new(None),
-            busy_mods: Mutex::new(HashSet::new()),
-            msa_pending: Mutex::new(None),
-        }
+        AppState::for_tests(Core::open_in_memory().unwrap(), data.to_path_buf())
     }
 
     /// Moves items into a folder that plays the Windows bin; says « too big »

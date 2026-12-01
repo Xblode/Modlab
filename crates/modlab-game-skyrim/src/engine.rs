@@ -24,7 +24,17 @@
 //!   with its size and hash, so it can be taken out again later;
 //! - taking a file out *moves* it into `<store>/retired` (and moves the
 //!   original back from `backup`), it never deletes anything; a file that no
-//!   longer matches what ModLab placed (changed by hand) is left untouched.
+//!   longer matches what ModLab placed (changed by hand) is left untouched;
+//! - a copy made by an operation that is then abandoned is *rolled back*
+//!   (`rollback_root_files`): the file ModLab fabricated is taken out again
+//!   and the original it replaced is put back, leaving no trace in the store;
+//! - every file placed is also listed in a *pending* journal
+//!   (`engine-pending.tsv`) until its guard commits. A crash leaves the list
+//!   behind, and the next launch adopts those files under its own guard;
+//! - a cross-volume move is copy, BLAKE3 check, then removal of the original
+//!   — and only of a file ModLab itself fabricated (see `move_file_with`);
+//! - a `.modlab-tmp` left beside the game by an interrupted copy is swept
+//!   (`sweep_stale_tmp`).
 
 use modlab_core::loadout::{LoadoutEntryRow, STATUS_INSTALLED};
 use std::fs;
@@ -37,6 +47,8 @@ use std::path::{Path, PathBuf};
 pub const LOADER_FILE: &str = crate::tool_archive::SE_LOADER_FILE;
 
 const MANIFEST_FILE: &str = "engine-files.tsv";
+const PENDING_FILE: &str = "engine-pending.tsv";
+const TMP_SUFFIX: &str = ".modlab-tmp";
 const BACKUP_DIR: &str = "backup";
 const RETIRED_DIR: &str = "retired";
 
@@ -111,6 +123,11 @@ pub struct InstallReport {
     pub backed_up: Vec<String>,
     /// Files already there with the very same bytes — left alone.
     pub identical: Vec<String>,
+    /// Files an earlier run placed and never committed (it crashed): found
+    /// identical and now owned by this run's guard. A subset of `identical`.
+    pub adopted: Vec<String>,
+    /// `.modlab-tmp` leftovers of an interrupted copy, swept before the copy.
+    pub swept: Vec<String>,
 }
 
 impl InstallReport {
@@ -118,6 +135,17 @@ impl InstallReport {
         self.copied.extend(other.copied);
         self.backed_up.extend(other.backed_up);
         self.identical.extend(other.identical);
+        self.adopted.extend(other.adopted);
+        self.swept.extend(other.swept);
+    }
+
+    /// The names an [`EngineInstallGuard`] must undo if the operation is
+    /// abandoned: what this run copied and what it adopted from a crash.
+    #[must_use]
+    pub fn guarded(&self) -> Vec<String> {
+        let mut names = self.copied.clone();
+        names.extend(self.adopted.iter().cloned());
+        names
     }
 }
 
@@ -216,36 +244,147 @@ fn matches_record(path: &Path, record: &Record) -> io::Result<bool> {
     Ok(bytes.len() as u64 == record.size && fnv1a(&bytes) == record.hash)
 }
 
-/// Move a file without ever deleting it: rename, or — across volumes — copy,
-/// check the copy, then drop the original.
-fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+/// The file operations of a move, so a test can stand in for a move across
+/// volumes (a rename that fails) and for a copy that corrupts.
+pub(crate) struct FsOps<'a> {
+    pub rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
+    pub copy: &'a dyn Fn(&Path, &Path) -> io::Result<u64>,
+}
+
+const REAL_FS: FsOps<'static> = FsOps {
+    rename: &|from, to| fs::rename(from, to),
+    copy: &|from, to| fs::copy(from, to),
+};
+
+/// Move a file: rename, or — across volumes — copy beside the target, check
+/// the copy byte for byte (BLAKE3), put it in place, and only then drop the
+/// original. Every file moved here is one ModLab fabricated (the copy it
+/// placed in the game folder, its backup of a player's original), never the
+/// player's only copy. A copy that differs is removed (ModLab fabricated it)
+/// and the original is left intact.
+pub(crate) fn move_file_with(from: &Path, to: &Path, ops: &FsOps<'_>) -> io::Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::rename(from, to).is_ok() {
+    if (ops.rename)(from, to).is_ok() {
         return Ok(());
     }
-    let copied = fs::copy(from, to)?;
-    if copied != fs::metadata(from)?.len() {
-        return Err(io::Error::other(format!(
-            "copie incomplète de {}",
-            from.display()
-        )));
+    let tmp = tmp_sibling(to);
+    let checked = (|| {
+        let copied = (ops.copy)(from, &tmp)?;
+        if copied != fs::metadata(from)?.len() {
+            return Err(io::Error::other(format!(
+                "copie incomplète de {}",
+                from.display()
+            )));
+        }
+        if modlab_core::store::hash_file(from)? != modlab_core::store::hash_file(&tmp)? {
+            return Err(io::Error::other(format!(
+                "la copie de {} ne correspond pas à l'original (empreinte différente) : l'original est intact",
+                from.display()
+            )));
+        }
+        fs::rename(&tmp, to)
+    })();
+    if let Err(e) = checked {
+        // Our own half-written copy: the one thing removed for good.
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::remove_file(from)
+    fs::remove_file(from)?;
+    Ok(())
+}
+
+fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+    move_file_with(from, to, &REAL_FS)
+}
+
+fn tmp_sibling(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(TMP_SUFFIX);
+    dest.with_file_name(name)
 }
 
 /// Copy `src` over `dest` through a temporary sibling, so a failure halfway
 /// never leaves a truncated DLL where the game would load it.
 fn replace_file(src: &Path, dest: &Path) -> io::Result<()> {
-    let mut tmp_name = dest.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".modlab-tmp");
-    let tmp = dest.with_file_name(tmp_name);
+    let tmp = tmp_sibling(dest);
     let result = fs::copy(src, &tmp).and_then(|_| fs::rename(&tmp, dest));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Remove the `*.modlab-tmp` files an interrupted copy left directly in the
+/// install root. They are half files ModLab fabricated itself (nothing else
+/// writes that suffix) and no game could use them: the one removal done for
+/// good here. Returns their names.
+pub fn sweep_stale_tmp(install_root: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(install_root) else {
+        return Vec::new();
+    };
+    let mut swept = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.len() > TMP_SUFFIX.len()
+            && name.ends_with(TMP_SUFFIX)
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            swept.push(name);
+        }
+    }
+    swept.sort();
+    swept
+}
+
+/// Names placed and not yet committed (see the module doc).
+pub fn pending_names(store: &Path) -> Vec<String> {
+    fs::read_to_string(store.join(PENDING_FILE))
+        .map(|t| {
+            t.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_pending(store: &Path, names: &[String]) -> io::Result<()> {
+    fs::create_dir_all(store)?;
+    let mut text = String::new();
+    for n in names {
+        text.push_str(n);
+        text.push('\n');
+    }
+    let tmp = store.join(format!("{PENDING_FILE}{TMP_SUFFIX}"));
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, store.join(PENDING_FILE))
+}
+
+fn add_pending(store: &Path, names: &[String]) -> io::Result<()> {
+    let mut all = pending_names(store);
+    for n in names {
+        if !all.iter().any(|a| a.eq_ignore_ascii_case(n)) {
+            all.push(n.clone());
+        }
+    }
+    write_pending(store, &all)
+}
+
+/// Forget `names` in the pending journal (their guard committed or undid them).
+pub fn clear_pending(store: &Path, names: &[String]) {
+    let all = pending_names(store);
+    if all.is_empty() {
+        return;
+    }
+    let kept: Vec<String> = all
+        .into_iter()
+        .filter(|a| !names.iter().any(|n| n.eq_ignore_ascii_case(a)))
+        .collect();
+    let _ = write_pending(store, &kept);
 }
 
 /// What an unfinished engine-disk change undoes on `Drop`.
@@ -296,8 +435,12 @@ impl EngineInstallGuard {
     }
 
     /// Keep the disk change — call only after the Plan DB (or launch) succeeded.
+    /// The files are no longer pending: a crash after this leaves them as
+    /// ModLab's committed install.
     pub fn commit(&mut self) {
-        self.undo = None;
+        if let Some(EngineUndo::RemoveInstalled { names }) = self.undo.take() {
+            clear_pending(&self.store, &names);
+        }
     }
 }
 
@@ -305,10 +448,14 @@ impl Drop for EngineInstallGuard {
     fn drop(&mut self) {
         match self.undo.take() {
             Some(EngineUndo::RemoveInstalled { names }) => {
-                let _ = uninstall_root_files(&self.install_root, &self.store, Some(&names));
+                // Exactly what this operation did, undone: no trace left.
+                let _ = rollback_root_files(&self.install_root, &self.store, &names);
+                clear_pending(&self.store, &names);
             }
             Some(EngineUndo::RestoreUninstalled { source }) => {
-                let _ = install_root_files(&source, &self.install_root, &self.store);
+                if let Ok(report) = install_root_files(&source, &self.install_root, &self.store) {
+                    clear_pending(&self.store, &report.guarded());
+                }
             }
             None => {}
         }
@@ -329,6 +476,8 @@ pub fn install_root_files(
 ) -> io::Result<InstallReport> {
     let mut report = InstallReport::default();
     let mut records = load_manifest(store)?;
+    report.swept = sweep_stale_tmp(install_root);
+    let pending = pending_names(store);
 
     let outcome = (|| -> io::Result<()> {
         for name in engine_root_files(source)? {
@@ -356,6 +505,11 @@ pub fn install_root_files(
                         records[i].size = size;
                         records[i].hash = hash;
                         save_manifest(store, &records)?;
+                        // Placed by a run that never committed (a crash):
+                        // this run's guard owns it now.
+                        if pending.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+                            report.adopted.push(name.clone());
+                        }
                     }
                     report.identical.push(name);
                     continue;
@@ -364,46 +518,130 @@ pub fn install_root_files(
                     current.len() as u64 == records[i].size && fnv1a(&current) == records[i].hash
                 });
                 if !ours {
-                    // Somebody else's file: set it aside before anything else.
-                    let backups = store.join(BACKUP_DIR);
-                    fs::create_dir_all(&backups)?;
-                    let target = unique_path(&backups, &name);
-                    let copied = fs::copy(&dest, &target)?;
-                    if copied != current.len() as u64 {
-                        return Err(io::Error::other(format!(
-                            "sauvegarde incomplète de {}",
-                            dest.display()
-                        )));
+                    // A run that journaled this file and died before the copy
+                    // finished: the original is still here and already set
+                    // aside. Reuse that backup, never copy it twice.
+                    let already_aside = pending.iter().any(|p| p.eq_ignore_ascii_case(&name))
+                        && backup.as_ref().is_some_and(|b| {
+                            fs::read(store.join(BACKUP_DIR).join(b)).is_ok_and(|x| x == current)
+                        });
+                    if !already_aside {
+                        // Somebody else's file: set it aside before anything else.
+                        let backups = store.join(BACKUP_DIR);
+                        fs::create_dir_all(&backups)?;
+                        let target = unique_path(&backups, &name);
+                        let copied = fs::copy(&dest, &target)?;
+                        if copied != current.len() as u64 {
+                            return Err(io::Error::other(format!(
+                                "sauvegarde incomplète de {}",
+                                dest.display()
+                            )));
+                        }
+                        backup = target.file_name().map(|n| n.to_string_lossy().to_string());
+                        report.backed_up.push(name.clone());
                     }
-                    backup = target.file_name().map(|n| n.to_string_lossy().to_string());
-                    report.backed_up.push(name.clone());
                 }
             }
 
-            replace_file(&source.join(&name), &dest)?;
-            // Track before manifest save so a save failure still rolls this file back.
-            report.copied.push(name.clone());
+            // Journal first, copy second: whatever happens after the copy (a
+            // crash, a failed write), the next launch finds this file in
+            // `engine-pending.tsv` with the manifest line naming the backup
+            // of the player's original. A file the manifest already claims
+            // keeps its old line (it names its backup and still matches the
+            // bytes on disk); that line is refreshed right after the copy.
             let record = Record {
                 name: name.clone(),
                 size,
                 hash,
                 backup,
             };
-            match known {
-                Some(i) => records[i] = record,
-                None => records.push(record),
+            let was_pending = pending.iter().any(|p| p.eq_ignore_ascii_case(&name));
+            let before = records.clone();
+            let undo_journal = |records: &[Record]| {
+                let _ = save_manifest(store, records);
+                if !was_pending {
+                    clear_pending(store, std::slice::from_ref(&name));
+                }
+            };
+            add_pending(store, std::slice::from_ref(&name))?;
+            if known.is_none() {
+                records.push(record.clone());
+                if let Err(e) = save_manifest(store, &records) {
+                    undo_journal(&before);
+                    return Err(e);
+                }
             }
-            save_manifest(store, &records)?;
+            if let Err(e) = replace_file(&source.join(&name), &dest) {
+                // Nothing was placed: this file's journal lines go.
+                undo_journal(&before);
+                return Err(e);
+            }
+            report.copied.push(name.clone());
+            if let Some(i) = known {
+                records[i] = record;
+                save_manifest(store, &records)?;
+            }
         }
         Ok(())
     })();
 
     if let Err(e) = outcome {
-        if !report.copied.is_empty() {
-            let _ = uninstall_root_files(install_root, store, Some(&report.copied));
+        let undo = report.guarded();
+        if !undo.is_empty() {
+            let _ = rollback_root_files(install_root, store, &undo);
+            clear_pending(store, &undo);
         }
         return Err(e);
     }
+    Ok(report)
+}
+
+/// Undo what `install_root_files` placed *in an operation that is being
+/// abandoned*: each named file that still is exactly what ModLab placed is
+/// taken out (ModLab fabricated it; the mod's own copy is untouched), the
+/// original it replaced comes back from `backup`, and its manifest line goes.
+/// Unlike [`uninstall_root_files`] nothing is parked in `retired`, so an
+/// abandoned launch leaves nothing behind in the store. A file changed by
+/// hand since is left alone.
+pub fn rollback_root_files(
+    install_root: &Path,
+    store: &Path,
+    names: &[String],
+) -> io::Result<UninstallReport> {
+    let mut report = UninstallReport::default();
+    let records = load_manifest(store)?;
+    let mut kept = Vec::new();
+    for record in records {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&record.name)) {
+            kept.push(record);
+            continue;
+        }
+        let dest = install_root.join(&record.name);
+        if dest.exists() {
+            if !matches_record(&dest, &record)? {
+                report.left_alone.push(record.name.clone());
+                kept.push(record);
+                continue;
+            }
+            report.removed.push(record.name.clone());
+        }
+        let from = record
+            .backup
+            .as_ref()
+            .map(|b| store.join(BACKUP_DIR).join(b))
+            .filter(|f| f.is_file());
+        match from {
+            // The original goes back *over* the copy (a replacing rename):
+            // the loader is never missing from the folder, not even briefly.
+            Some(from) => {
+                move_file(&from, &dest)?;
+                report.restored.push(record.name.clone());
+            }
+            None if dest.exists() => fs::remove_file(&dest)?,
+            None => {}
+        }
+    }
+    save_manifest(store, &kept)?;
     Ok(report)
 }
 
@@ -450,6 +688,7 @@ pub fn uninstall_root_files(
         }
     }
     save_manifest(store, &kept)?;
+    clear_pending(store, &report.removed);
     Ok(report)
 }
 
@@ -468,8 +707,10 @@ pub fn ensure_engine_installed(
         match install_root_files(&row.source_path, install_root, store) {
             Ok(report) => total.merge(report),
             Err(e) => {
-                if !total.copied.is_empty() {
-                    let _ = uninstall_root_files(install_root, store, Some(&total.copied));
+                let undo = total.guarded();
+                if !undo.is_empty() {
+                    let _ = rollback_root_files(install_root, store, &undo);
+                    clear_pending(store, &undo);
                 }
                 return Err(e);
             }
@@ -876,5 +1117,255 @@ mod tests {
         assert!(!game.path().join("skse64_1_7_104.dll").exists());
         // The blocker directory itself is left as we found it.
         assert!(blocker.is_dir());
+    }
+
+    // ---- Lot E3: transactional copy, stale temporaries, verified moves. ----
+
+    fn manifest_lines(store: &Path) -> usize {
+        fs::read_to_string(store.join(MANIFEST_FILE))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    #[test]
+    fn a_failed_replace_removes_its_tmp_file_and_stale_ones_are_swept() {
+        let skse = fake_skse_mod();
+        let game = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        // A `.modlab-tmp` left by an earlier crash, for a file this mod ships
+        // and for one it does not.
+        write(game.path(), "skse64_loader.exe.modlab-tmp", b"half a file");
+        write(game.path(), "gone.dll.modlab-tmp", b"half a file");
+        // A directory blocks one destination: the copy to its tmp works, the
+        // rename fails.
+        fs::create_dir_all(game.path().join("skse64_steam_loader.dll")).unwrap();
+
+        install_root_files(skse.path(), game.path(), store.path()).unwrap_err();
+
+        assert!(!game
+            .path()
+            .join("skse64_steam_loader.dll.modlab-tmp")
+            .exists());
+        assert!(!game.path().join("skse64_loader.exe.modlab-tmp").exists());
+        // E3: the orphan nobody reinstalls is swept too.
+        assert!(!game.path().join("gone.dll.modlab-tmp").exists());
+    }
+
+    #[test]
+    fn the_sweep_removes_only_tmp_files_at_the_top_of_the_install_root() {
+        let game = tempfile::tempdir().unwrap();
+        write(game.path(), "a.dll.modlab-tmp", b"x");
+        write(game.path(), "keep.dll", b"x");
+        write(game.path(), "Data/deep.modlab-tmp", b"x");
+        write(game.path(), ".modlab-tmp", b"x");
+        let swept = sweep_stale_tmp(game.path());
+        assert_eq!(swept, ["a.dll.modlab-tmp"]);
+        assert!(game.path().join("keep.dll").is_file());
+        assert!(game.path().join("Data/deep.modlab-tmp").is_file());
+        assert!(game.path().join(".modlab-tmp").is_file());
+    }
+
+    #[test]
+    fn rollback_puts_the_players_file_back_and_leaves_the_store_empty() {
+        let skse = fake_skse_mod();
+        let game = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        write(game.path(), "skse64_loader.exe", b"players loader");
+
+        let report = install_root_files(skse.path(), game.path(), store.path()).unwrap();
+        assert_eq!(report.backed_up, ["skse64_loader.exe"]);
+        rollback_root_files(game.path(), store.path(), &report.copied).unwrap();
+
+        assert_eq!(
+            fs::read(game.path().join("skse64_loader.exe")).unwrap(),
+            b"players loader"
+        );
+        assert!(!game.path().join("skse64_1_7_104.dll").exists());
+        assert_eq!(manifest_lines(store.path()), 0);
+        assert!(!store.path().join(RETIRED_DIR).exists());
+    }
+
+    #[test]
+    fn a_file_changed_by_hand_is_not_rolled_back() {
+        let skse = fake_skse_mod();
+        let game = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let report = install_root_files(skse.path(), game.path(), store.path()).unwrap();
+        fs::write(game.path().join("skse64_loader.exe"), b"edited by hand").unwrap();
+        let undone = rollback_root_files(game.path(), store.path(), &report.copied).unwrap();
+        assert_eq!(undone.left_alone, ["skse64_loader.exe"]);
+        assert_eq!(
+            fs::read(game.path().join("skse64_loader.exe")).unwrap(),
+            b"edited by hand"
+        );
+    }
+
+    /// The store as a launch that died right after the copy leaves it: the
+    /// journal lines and the backup are on disk, the new loader is in place.
+    fn crashed_store(game: &Path, store: &Path, copied: bool) {
+        let name = "skse64_loader.exe";
+        write(store, &format!("{BACKUP_DIR}/{name}"), b"players loader");
+        let new = b"fake loader";
+        let record = Record {
+            name: name.to_string(),
+            size: new.len() as u64,
+            hash: fnv1a(new),
+            backup: Some(name.to_string()),
+        };
+        save_manifest(store, &[record]).unwrap();
+        write_pending(store, &[name.to_string()]).unwrap();
+        write(game, name, if copied { new } else { b"players loader" });
+    }
+
+    #[test]
+    fn a_crash_right_after_the_copy_still_lets_the_next_launch_restore_the_original() {
+        let skse = fake_skse_mod();
+        let game = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        crashed_store(game.path(), store.path(), true);
+
+        let report = install_root_files(skse.path(), game.path(), store.path()).unwrap();
+        assert!(report.adopted.contains(&"skse64_loader.exe".to_string()));
+        rollback_root_files(game.path(), store.path(), &report.guarded()).unwrap();
+        assert_eq!(
+            fs::read(game.path().join("skse64_loader.exe")).unwrap(),
+            b"players loader"
+        );
+    }
+
+    #[test]
+    fn a_crash_before_the_copy_finished_reuses_the_backup_already_made() {
+        let skse = fake_skse_mod();
+        let game = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        crashed_store(game.path(), store.path(), false);
+
+        let report = install_root_files(skse.path(), game.path(), store.path()).unwrap();
+        assert!(report.backed_up.is_empty());
+        assert_eq!(
+            fs::read_dir(store.path().join(BACKUP_DIR)).unwrap().count(),
+            1
+        );
+        rollback_root_files(game.path(), store.path(), &report.guarded()).unwrap();
+        assert_eq!(
+            fs::read(game.path().join("skse64_loader.exe")).unwrap(),
+            b"players loader"
+        );
+    }
+
+    #[test]
+    fn a_manifest_write_error_leaves_the_game_folder_and_the_journal_untouched() {
+        let skse = fake_skse_mod();
+        let game = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        write(game.path(), "skse64_loader.exe", b"players loader");
+        // A directory where the manifest's temporary file goes: every save fails.
+        fs::create_dir_all(store.path().join(format!("{MANIFEST_FILE}.tmp"))).unwrap();
+
+        assert!(install_root_files(skse.path(), game.path(), store.path()).is_err());
+        assert_eq!(
+            fs::read(game.path().join("skse64_loader.exe")).unwrap(),
+            b"players loader"
+        );
+        assert!(!game.path().join("skse64_1_7_104.dll").exists());
+        assert!(pending_names(store.path()).is_empty());
+    }
+
+    #[test]
+    fn an_updated_file_stays_claimed_and_rollback_puts_the_original_over_the_copy() {
+        let skse = fake_skse_mod();
+        let game = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        write(game.path(), "skse64_loader.exe", b"players loader");
+        install_root_files(skse.path(), game.path(), store.path()).unwrap();
+        clear_pending(store.path(), &pending_names(store.path()));
+        // A new SKSE version.
+        write(skse.path(), "skse64_loader.exe", b"newer loader");
+        let report = install_root_files(skse.path(), game.path(), store.path()).unwrap();
+        assert!(report.copied.contains(&"skse64_loader.exe".to_string()));
+        assert_eq!(manifest_lines(store.path()), 3);
+
+        rollback_root_files(game.path(), store.path(), &report.guarded()).unwrap();
+        assert_eq!(
+            fs::read(game.path().join("skse64_loader.exe")).unwrap(),
+            b"players loader"
+        );
+        assert!(!game.path().join("skse64_loader.exe.modlab-tmp").exists());
+    }
+    #[test]
+    fn a_guard_that_commits_clears_the_pending_journal() {
+        let skse = fake_skse_mod();
+        let game = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let report = install_root_files(skse.path(), game.path(), store.path()).unwrap();
+        assert_eq!(pending_names(store.path()).len(), 3);
+        let mut guard = EngineInstallGuard::after_install(
+            game.path().to_path_buf(),
+            store.path().to_path_buf(),
+            report.guarded(),
+        );
+        guard.commit();
+        assert!(pending_names(store.path()).is_empty());
+        assert!(game.path().join("skse64_loader.exe").is_file());
+    }
+
+    #[test]
+    fn a_cross_volume_move_is_checked_by_hash_before_the_original_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "from/a.dll", b"the real bytes");
+        let from = dir.path().join("from/a.dll");
+        let to = dir.path().join("to/a.dll");
+        let no_rename = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::CrossesDevices));
+        let copy = |a: &Path, b: &Path| fs::copy(a, b);
+
+        move_file_with(
+            &from,
+            &to,
+            &FsOps {
+                rename: &no_rename,
+                copy: &copy,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&to).unwrap(), b"the real bytes");
+        assert!(!from.exists(), "a verified copy lets the original go");
+        assert!(!dir.path().join("to/a.dll.modlab-tmp").exists());
+    }
+
+    #[test]
+    fn a_cross_volume_copy_that_differs_is_refused_and_the_original_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "from/a.dll", b"the real bytes");
+        let from = dir.path().join("from/a.dll");
+        let to = dir.path().join("to/a.dll");
+        let no_rename = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::CrossesDevices));
+        // Same length, one byte flipped: only a hash notices.
+        let corrupting = |a: &Path, b: &Path| {
+            let mut bytes = fs::read(a)?;
+            bytes[0] ^= 1;
+            fs::write(b, &bytes)?;
+            Ok(bytes.len() as u64)
+        };
+
+        let err = move_file_with(
+            &from,
+            &to,
+            &FsOps {
+                rename: &no_rename,
+                copy: &corrupting,
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("empreinte"), "{err}");
+        assert_eq!(
+            fs::read(&from).unwrap(),
+            b"the real bytes",
+            "original intact"
+        );
+        assert!(!to.exists(), "nothing half-placed at the target");
+        assert!(!dir.path().join("to/a.dll.modlab-tmp").exists());
     }
 }

@@ -26,7 +26,6 @@ use modlab_core::relocate::{Transfer, TransferOps};
 use modlab_core::trash::{format_size, Recycler};
 use serde::Serialize;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Manager};
 
 /// What the dry run found, and the sentences the confirmation shows.
@@ -268,9 +267,7 @@ pub(crate) fn run_preview(
 
 /// Refuse while a game, an install, a transfer or the background pass runs.
 pub(crate) fn refuse_while_busy(state: &AppState, background_pass: bool) -> Result<(), String> {
-    if state.game_running.load(Ordering::SeqCst) {
-        return Err("Une partie est en cours : réessaie quand elle est finie.".into());
-    }
+    state.refuse_if_game_runs("réessaie quand elle est finie.")?;
     refuse_if_busy(state, background_pass)
 }
 
@@ -399,29 +396,12 @@ pub(crate) fn run_move(
 mod tests {
     use super::*;
     use modlab_core::Core;
-    use std::collections::HashSet;
+
     use std::fs;
     use std::path::Path;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
 
     fn state(data: &Path) -> AppState {
-        AppState {
-            core: Mutex::new(Core::open_in_memory().unwrap()),
-            data_root: data.to_path_buf(),
-            game_running: AtomicBool::new(false),
-            session_stop: AtomicBool::new(false),
-            minecraft_pid: Mutex::new(None),
-            active_session_loadout: Mutex::new(None),
-            active_game: Mutex::new(None),
-            active_loadout: Mutex::new(None),
-            in_flight: Mutex::new(Vec::new()),
-            browser_page: Mutex::new(None),
-            pending_origins: Mutex::new(Vec::new()),
-            last_session: Mutex::new(None),
-            busy_mods: Mutex::new(HashSet::new()),
-            msa_pending: Mutex::new(None),
-        }
+        AppState::for_tests(Core::open_in_memory().unwrap(), data.to_path_buf())
     }
 
     /// A Minecraft instance with one file in its folder.
@@ -666,7 +646,7 @@ mod tests {
         .is_err());
         drop(claim);
         // A game.
-        state.game_running.store(true, Ordering::SeqCst);
+        let game = state.session.begin("game", 1, 1).unwrap();
         let err = run_move(
             &state,
             false,
@@ -679,7 +659,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("partie"), "{err}");
-        state.game_running.store(false, Ordering::SeqCst);
+        drop(game);
         // A transfer.
         state
             .in_flight

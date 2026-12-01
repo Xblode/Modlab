@@ -85,12 +85,12 @@ fn run(app: &AppHandle) {
     ) else {
         return;
     };
-    if state.game_running.load(Ordering::SeqCst) {
+    if state.session.is_active() {
         eprintln!(
             "[archives] une partie est en cours : la vérification des archives attend sa fin"
         );
     }
-    let game_running = || state.game_running.load(Ordering::SeqCst);
+    let game_running = || state.session.is_active();
     // A poisoned list is read as "a transfer may be running": nothing is judged.
     let live_transfer = |download_id: i64| {
         state.in_flight.lock().map_or(true, |list| {

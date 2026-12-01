@@ -26,12 +26,14 @@ pub mod launch;
 pub mod loader_install;
 pub mod msa;
 pub mod official_launcher;
+pub mod play;
 pub mod tool_archive;
 
 use modlab_core::game_adapter::{
     ArchiveMetadata, ArchiveSource, CategoryHint, ClassifiedTool, DependencyMod, GameAdapter,
-    GameCategory, GameInstall, InstanceRootPolicy, LocationQuery, ModDependencyReport,
-    PrepareInstall, PreparedMod, SlotPath, StagedMod, ToolClassifyQuery,
+    GameCategory, GameInstall, InstanceRootPolicy, LaunchContext, LaunchOutcome, LocationQuery,
+    LogChunk, ModDependencyReport, PrepareInstall, PreparedLaunch, PreparedMod, RunningGame,
+    SlotPath, StagedMod, ToolClassifyQuery,
 };
 use std::path::{Path, PathBuf};
 
@@ -216,6 +218,38 @@ impl GameAdapter for MinecraftAdapter {
         let recorded = install::recorded_files(data_root, mod_id);
         instance::enabled_change(source, &recorded, enabled)
     }
+    fn prepare_launch(&self, ctx: &LaunchContext<'_>) -> Result<Box<dyn PreparedLaunch>, String> {
+        play::prepare(ctx).map(|p| Box::new(p) as Box<dyn PreparedLaunch>)
+    }
+
+    fn start_launch(
+        &self,
+        prepared: Box<dyn PreparedLaunch>,
+    ) -> Result<Box<dyn RunningGame>, String> {
+        play::start(prepared)
+    }
+
+    fn follow_launch(
+        &self,
+        running: &mut dyn RunningGame,
+        stop: &std::sync::atomic::AtomicBool,
+        on_log: &mut dyn FnMut(&LogChunk),
+    ) -> Result<LaunchOutcome, String> {
+        play::follow(running, stop, on_log)
+    }
+
+    fn stop_launch(&self, pids: &[u32]) -> Vec<String> {
+        play::stop(pids)
+    }
+
+    fn finish_launch(
+        &self,
+        running: Box<dyn RunningGame>,
+        outcome: LaunchOutcome,
+        loadout_id: i64,
+    ) -> modlab_core::session::SessionReport {
+        play::finish(running, outcome, loadout_id)
+    }
 }
 
 /// Empty directories created with a new Minecraft instance folder.
@@ -336,5 +370,20 @@ mod tests {
             assert_eq!(install.id, "minecraft");
             assert!(install.root.is_dir());
         }
+    }
+
+    #[test]
+    fn graphics_settings_are_not_supported() {
+        use modlab_core::game_adapter::{GraphicsContext, GraphicsSettings, NO_GRAPHICS};
+        let ctx = GraphicsContext {
+            file: None,
+            data_root: std::path::Path::new("."),
+        };
+        assert_eq!(MinecraftAdapter.read_graphics(&ctx), Ok(None));
+        assert_eq!(
+            MinecraftAdapter.write_graphics(&ctx, &GraphicsSettings::new()),
+            Err(NO_GRAPHICS.to_string())
+        );
+        assert_eq!(MinecraftAdapter.prefs_file_slot(), None);
     }
 }

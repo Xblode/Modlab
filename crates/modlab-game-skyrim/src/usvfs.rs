@@ -514,6 +514,23 @@ impl Vfs {
         startup_timeout: Duration,
         stop: Option<&AtomicBool>,
     ) -> Result<(), UsvfsError> {
+        self.wait_for_session_end_tracking(poll_interval, startup_timeout, stop, &mut |_| {})
+    }
+
+    /// [`wait_for_session_end_cancellable`](Self::wait_for_session_end_cancellable)
+    /// that tells `on_pids` the processes registered against this instance
+    /// every time it looks (the whole set, only those still alive). Those are
+    /// the real game and what it spawned: the loader that started them has
+    /// usually exited by then, and the set empties once the game has gone.
+    pub fn wait_for_session_end_tracking(
+        &self,
+        poll_interval: Duration,
+        startup_timeout: Duration,
+        stop: Option<&AtomicBool>,
+        on_pids: &mut dyn FnMut(&[u32]),
+    ) -> Result<(), UsvfsError> {
+        // A new session: identities of an earlier one must not judge this one.
+        forget_processes();
         let stop_requested = || stop.is_some_and(|f| f.load(Ordering::SeqCst));
 
         let start = std::time::Instant::now();
@@ -521,7 +538,13 @@ impl Vfs {
             if stop_requested() {
                 return Err(UsvfsError::SessionStopRequested);
             }
-            if self.registered_process_count()? > 0 {
+            let registered = self.registered_pids()?;
+            if !registered.is_empty() {
+                let alive: Vec<u32> = registered
+                    .into_iter()
+                    .filter(|pid| process_alive(*pid))
+                    .collect();
+                on_pids(&alive);
                 break;
             }
             if start.elapsed() > startup_timeout {
@@ -536,10 +559,13 @@ impl Vfs {
             }
             std::thread::sleep(poll_interval);
             let pids = self.registered_pids()?;
-            if pids.is_empty() {
-                return Ok(());
-            }
-            if pids.iter().all(|pid| !process_alive(*pid)) {
+            let alive: Vec<u32> = pids
+                .iter()
+                .copied()
+                .filter(|pid| process_alive(*pid))
+                .collect();
+            on_pids(&alive);
+            if pids.is_empty() || alive.is_empty() {
                 return Ok(());
             }
         }
@@ -673,22 +699,104 @@ impl Drop for Vfs {
 /// (`.modlab-dev\mods\10`), so a relative link points at a folder that does
 /// not exist next to `SkyrimSE.exe` and SKSE scans an empty
 /// `Data\SKSE\Plugins`.
-/// Whether Windows still has a process with this PID (used to detect stale
-/// USVFS registrations after the game was closed outside ModLab).
+/// Whether Windows still has *the* process ModLab saw under this PID.
+///
+/// A PID is recycled once its process ends, so « a process answers to this
+/// number » is not enough. When [`remember_process`] recorded the creation
+/// time of the process first seen under `pid`, only a process with that very
+/// creation time counts; a PID never remembered is judged by existence alone.
+/// A process that cannot be opened (access denied) is not ModLab's game: it
+/// does not count as alive. An exited process whose handle is still held
+/// elsewhere does not count either.
 #[cfg(windows)]
 pub fn process_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
+    match probe_process(pid) {
+        None => false,
+        Some(seen) => match known_identity(pid) {
+            None => true,
+            Some(known) => seen == Some(known),
+        },
     }
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    const ERROR_ACCESS_DENIED: u32 = 5;
+}
+
+/// Whether `pid` is a process whose identity was remembered and still
+/// matches: the only kind `stop` is allowed to close.
+#[cfg(windows)]
+pub fn process_pid_is_remembered(pid: u32) -> bool {
+    known_identity(pid).is_some_and(|known| probe_process(pid) == Some(Some(known)))
+}
+
+/// Remember the creation time of the process now answering to `pid` (once:
+/// an identity already remembered is kept). Called when USVFS reports a
+/// process, so a later reuse of the number is told apart.
+#[cfg(windows)]
+pub fn remember_process(pid: u32) {
+    if known_identity(pid).is_some() {
+        return;
+    }
+    if let Some(Some(created)) = probe_process(pid) {
+        identities().insert(pid, created);
+    }
+}
+
+/// Forget every remembered identity (a new session starts).
+#[cfg(windows)]
+pub fn forget_processes() {
+    identities().clear();
+}
+
+/// Test seam: remember an arbitrary identity for `pid`.
+#[cfg(all(windows, test))]
+pub(crate) fn remember_process_as(pid: u32, created: u64) {
+    identities().insert(pid, created);
+}
+
+#[cfg(windows)]
+fn identities() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u32, u64>> {
+    static KNOWN: std::sync::Mutex<std::collections::BTreeMap<u32, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(windows)]
+fn known_identity(pid: u32) -> Option<u64> {
+    identities().get(&pid).copied()
+}
+
+/// `None`: no such running process (or it cannot be opened). `Some(created)`:
+/// it runs, with this creation time (`None` when Windows would not tell).
+#[cfg(windows)]
+fn probe_process(pid: u32) -> Option<Option<u64>> {
+    if pid == 0 {
+        return None;
+    }
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return windows_sys::Win32::Foundation::GetLastError() == ERROR_ACCESS_DENIED;
+            return None;
         }
+        let mut code = 0u32;
+        let running = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE;
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let timed = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
         CloseHandle(handle);
-        true
+        if !running {
+            return None;
+        }
+        Some(
+            timed.then(|| {
+                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
+            }),
+        )
     }
 }
 
@@ -697,13 +805,21 @@ pub fn process_pid_alive(_pid: u32) -> bool {
     false
 }
 
-#[cfg(windows)]
-fn process_alive(pid: u32) -> bool {
-    process_pid_alive(pid)
+#[cfg(not(windows))]
+pub fn process_pid_is_remembered(_pid: u32) -> bool {
+    false
 }
 
 #[cfg(not(windows))]
+pub fn remember_process(_pid: u32) {}
+
+#[cfg(not(windows))]
+pub fn forget_processes() {}
+
+/// What the wait loop calls on each PID USVFS reports: remember it the first
+/// time it is seen, then say whether it is still that process.
 fn process_alive(pid: u32) -> bool {
+    remember_process(pid);
     process_pid_alive(pid)
 }
 

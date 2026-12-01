@@ -11,7 +11,7 @@
 
 use clap::{Parser, Subcommand};
 use modlab_core::adapter_registry::AdapterRegistry;
-use modlab_core::game_adapter::GameAdapter;
+use modlab_core::game_adapter::{GameAdapter, LaunchContext};
 use modlab_core::{archive, conflicts, loadout, open_at, store::Store, transaction};
 use modlab_game_minecraft::{instance as mc_instance, MinecraftAdapter};
 use modlab_game_skyrim::{installer, mo2, usvfs, SkyrimAdapter};
@@ -320,57 +320,62 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             usvfs_dll,
             loadout_id,
         } => {
-            let install = SkyrimAdapter
-                .detect()
-                .ok_or("Skyrim SE introuvable sur cette machine")?;
-            let data_dir = install.root.join("Data");
-            let loader = install.root.join("skse64_loader.exe");
-            if !loader.is_file() {
-                return Err(format!(
-                    "skse64_loader.exe introuvable dans {}",
-                    install.root.display()
-                )
-                .into());
-            }
-            let rows = loadout::entries(&core, loadout_id)?;
-
-            // Deterministic per-loadout name — never the shared "modlab"
-            // literal — so two loadouts launched independently can't
-            // reconnect to the same VFS session (see
-            // usvfs::instance_name's doc).
-            let vfs_instance_name = usvfs::instance_name("skyrim", loadout_id);
-            let mut vfs = usvfs::Vfs::create(&usvfs_dll, &vfs_instance_name)?;
-            let mut tx = transaction::Transaction::new(&core, "skyrim.usvfs");
-            tx.step(format!("usvfs instance '{vfs_instance_name}' connected"));
-            tx.commit()?;
-            let linked = usvfs::deploy_enabled_mods(&vfs, &rows, &data_dir)?;
-            println!(
-                "{linked} mod(s) déployé(s) virtuellement sur {}.",
-                data_dir.display()
-            );
-
-            let cmd = format!("\"{}\"", loader.display());
-            println!("Lancement de {cmd}...");
-            vfs.launch_hooked_visible(&cmd, &install.root)?;
-
+            // The same path as the app: the adapter prepares (SKSE through its
+            // manifest, virtual filesystem, virtual mod rows, plugins.txt),
+            // starts, follows and finishes. Only the output is the CLI's.
+            let session = modlab_core::session::Session::new();
+            // Same lock as the app's: one game at a time across both.
+            let access = session.begin_for_loadout_locked(&core, &data_root, loadout_id)?;
+            let adapter = SkyrimAdapter;
+            let prepared = adapter.prepare_launch(&LaunchContext {
+                core: &core,
+                data_root: &data_root,
+                loadout_id,
+                options: serde_json::json!({ "usvfs_dll": usvfs_dll.display().to_string() }),
+            })?;
+            println!("Lancement de Skyrim par SKSE...");
+            let mut running =
+                session.start_unless_stopped(prepared, |p| adapter.start_launch(p))?;
+            access.set_running();
             println!(
                 "Jeu lancé. En attente de la fin de la session (ferme Skyrim pour terminer)..."
             );
-            vfs.wait_for_session_end(Duration::from_secs(2), Duration::from_secs(60))?;
-
-            // Explicit, verified disconnect rather than leaving it to
-            // `Drop`: a silently failed teardown here would leave a stale
-            // session for the next launch of this same loadout to collide
-            // with.
-            let disconnect_result = vfs.disconnect();
-            let step = match &disconnect_result {
-                Ok(()) => format!("usvfs instance '{vfs_instance_name}' disconnected (confirmed)"),
-                Err(e) => format!("usvfs instance '{vfs_instance_name}' disconnect FAILED: {e}"),
-            };
-            let mut tx = transaction::Transaction::new(&core, "skyrim.usvfs");
-            tx.step(step);
-            tx.commit()?;
-            disconnect_result?;
+            // A follow that fails must not skip the end of the session: the
+            // game may still run, and the disconnect and the journal still
+            // have to be done (and confirmed) once it has gone.
+            let outcome = adapter
+                .follow_launch_tracking(
+                    &mut *running,
+                    session.stop_flag(),
+                    &mut |_| {},
+                    &mut |pids| access.set_pids(pids),
+                )
+                .unwrap_or_else(|e| modlab_core::game_adapter::LaunchOutcome {
+                    stopped: false,
+                    exit_code: None,
+                    error: Some(e),
+                });
+            session.wait_until_tracked_gone(
+                &modlab_game_skyrim::usvfs::process_pid_alive,
+                Duration::from_secs(1),
+                &mut |_| {
+                    eprintln!("Le jeu tourne encore : ferme-le, la session se terminera ensuite...")
+                },
+            );
+            let report = adapter.finish_launch(running, outcome, loadout_id);
+            if !report.journal.is_empty() {
+                let mut tx = transaction::Transaction::new(&core, "skyrim.session");
+                for step in &report.journal {
+                    tx.step(step.clone());
+                }
+                tx.commit()?;
+            }
+            for note in &report.notes {
+                println!("  ! {note}");
+            }
+            if let Some(error) = report.error {
+                return Err(error.into());
+            }
             println!("Session terminée, VFS déconnectée.");
         }
         Commands::LoadoutConflicts { loadout_id } => {

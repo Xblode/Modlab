@@ -64,13 +64,13 @@ flowchart TB
 
 Les flèches sont les dépendances de crates (`Cargo.toml:2-9`, `Cargo.toml` de chaque crate). Deux faits qui ne se lisent pas dans le schéma idéal :
 
-- L'hôte Tauri appelle les adaptateurs directement, sans passer par le Core, pour le lancement et le déploiement (écart E2).
+- Le lancement passe par le Core depuis le lot E (30 nov.) : le Core possède la partie (`session`) et le contrat de lancement (`GameAdapter`), l'adaptateur sait lancer son jeu, l'hôte ne garde que les commandes, le fil et les événements. Le déploiement des mods et le diagnostic restent appelés directement par l'hôte (écart E3).
 - `modlab-ai` ne dépend de rien : l'hôte lui passe des faits (`crates/modlab-ai/src/lib.rs:1-14`).
 
 | Bloc | Rôle réel |
 | --- | --- |
 | UI React (`ui/`) | Interface. Montre ce que les capabilities déclarent. Miroir TS du contrat écrit à la main (`ui/src/api.ts:1-6`) |
-| Hôte Tauri (`crates/modlab-ui`) | Pont IPC, mais aussi navigateur intégré (second WebView2), téléchargements, lancement des jeux, session MSA. Tient l'état de session (`crates/modlab-ui/src/lib.rs:24`) |
+| Hôte Tauri (`crates/modlab-ui`) | Pont IPC, mais aussi navigateur intégré (second WebView2), téléchargements, commandes de lancement, session MSA. Tient l'`AppState`, dont la partie de jeu (`session`, possédée par le Core) |
 | Core (`crates/modlab-core`) | Base SQLite et journal, loadouts, installation, conflits, transactions, archives, magasin CAS, contrat `GameAdapter` |
 | Adaptateurs | Tout ce qui est propre à un jeu. Un crate par jeu |
 | IA locale | Moteur de règles + reformulation par un modèle local optionnel. Présente, gelée |
@@ -119,12 +119,14 @@ Le module `store` n'est appelé que par la CLI (écart E9). Flèches : dépendan
 
 | Crate | Modules | Ce qu'il porte |
 | --- | --- | --- |
-| `modlab-game-skyrim` | `lib` (adaptateur), `installer`, `fomod`, `mo2`, `usvfs`, `engine`, `skse`, `plugins`, `graphics`, `vanilla`, `dependencies`, `categories`, `archive_meta`, `tool_archive` | Installation et FOMOD, import MO2, déploiement USVFS, lancement SKSE, `plugins.txt` (lecture des en-têtes par `esplugin`) |
-| `modlab-game-minecraft` | `lib` (adaptateur), `install`, `instance`, `launch`, `loader_install`, `branch_loader`, `msa`, `official_launcher`, `dependencies`, `categories`, `filename`, `archive_meta`, `tool_archive` | Jars en dépôt direct, instances `.<slug>`, installation des loaders, Java, lancement par JVM directe, connexion MSA |
+| `modlab-game-skyrim` | `lib` (adaptateur), `installer`, `fomod`, `mo2`, `usvfs`, `engine`, `skse`, `plugins`, `graphics`, `vanilla`, `dependencies`, `categories`, `archive_meta`, `tool_archive` | Installation et FOMOD, import MO2, déploiement USVFS, lancement complet derrière le contrat (`launch` : SKSE par manifeste, USVFS, `plugins.txt` d'instance, arrêt, rapport), réglages graphiques, `plugins.txt` (lecture des en-têtes par `esplugin`) |
+| `modlab-game-minecraft` | `lib` (adaptateur), `install`, `instance`, `launch`, `play`, `loader_install`, `branch_loader`, `msa`, `official_launcher`, `dependencies`, `categories`, `filename`, `archive_meta`, `tool_archive` | Jars en dépôt direct, instances `.<slug>`, installation des loaders, Java, lancement par JVM directe (`play` = côté contrat, `launch` = la JVM), connexion MSA |
 
-Le trait `GameAdapter` (`crates/modlab-core/src/game_adapter.rs:825`) couvre : identité et capabilities, détection, emplacements de chemins, métadonnées d'archive, catégories, dépendances, et l'installation en étapes (`stage_archive`, `prepare_install`, `prepare_guided`, `retract_files`, lignes 937-974). Le lancement et le déploiement n'en font pas partie (`game_adapter.rs:821-824`).
+Le trait `GameAdapter` (`crates/modlab-core/src/game_adapter.rs:825`) couvre : identité et capabilities, détection, emplacements de chemins, métadonnées d'archive, catégories, dépendances, et l'installation en étapes (`stage_archive`, `prepare_install`, `prepare_guided`, `retract_files`, lignes 937-974). Depuis le lot E (30 nov.), il couvre aussi le lancement (`prepare_launch`, `start_launch`, `follow_launch`, `stop_launch`, `finish_launch`) et les réglages graphiques (`read_graphics`, `write_graphics`) ; le déploiement et le diagnostic n'en font toujours pas partie.
 
-**Hôte Tauri** (`crates/modlab-ui/src/`) : `lib.rs` (état, enregistrement des commandes), `commands/` (une commande IPC par fichier de domaine : `mods`, `loadouts`, `launch`, `downloads`, `browser`, `paths`, `settings`, `assistant`, `shell`, `msa`, `mc_loader`), `browser`, `downloads`, `download_progress`, `source_page`, `paths`, `ipc_paths`, `msa_store`.
+**Partage du lancement (lot E).** Le Core (`session.rs`) tient la partie pour tous les jeux : un seul accès à la fois, état (libre, préparation, en cours, arrêt), instance jouée, processus suivis, demande d'arrêt, dernier rapport. Un verrou de fichier `game-session.lock` dans les données empêche l'application et la CLI de lancer deux parties ensemble. Le Core ne connaît aucun jeu. L'adaptateur fait le travail propre au jeu : Minecraft (`play.rs`) prépare la branche et lance la JVM ; Skyrim (`launch.rs`) place SKSE par son manifeste, monte USVFS, lie les mods et `plugins.txt`, suit les vrais processus, ne ferme que ceux qu'il a lancés (identité vérifiée) et défait ses étapes en cas d'échec. L'hôte Tauri garde les commandes, le fil de travail, les événements `game://…` et le compte Microsoft. La CLI (`skse-launch`) suit le même chemin.
+
+**Hôte Tauri** (`crates/modlab-ui/src/`) : `lib.rs` (état, enregistrement des commandes), `commands/` (une commande IPC par fichier de domaine : `mods`, `loadouts`, `session`, `launch_minecraft`, `launch_skyrim`, `graphics`, `downloads`, `browser`, `paths`, `settings`, `assistant`, `shell`, `msa`, `mc_loader`), `browser`, `downloads`, `download_progress`, `source_page`, `paths`, `ipc_paths`, `msa_store`.
 
 ## 4. Principes cibles
 
@@ -172,7 +174,7 @@ Ni `games/skyrimse`, ni `loadout.toml`, ni dépôt git interne n'existent (aucun
 
 ## 6. Contraintes techniques connues
 
-- Un seul `Vfs` USVFS par processus. Le process Tauri tient le sien (`crates/modlab-ui/src/commands/launch.rs:809`) : pas de déploiement parallèle de deux loadouts. Si le besoin vient, il faudra un processus déployeur par session (ADR 0001).
+- Un seul `Vfs` USVFS par processus. Le process Tauri tient le sien (`crates/modlab-ui/src/commands/launch_skyrim.rs`) : pas de déploiement parallèle de deux loadouts. Si le besoin vient, il faudra un processus déployeur par session (ADR 0001).
 - USVFS est chargé par `libloading` avec un binding écrit à la main, confiné au crate Skyrim (`usvfs.rs:17-27,44`). La DLL est celle de MO2, trouvée par le slot de chemin `usvfs_dll`. Les noms de symboles de l'en-tête public ne sont pas ceux de la DLL réelle (build 0.5.5.1) : toujours vérifier un symbole avant de l'appeler. La version de la DLL n'est pas lue. La DLL n'est pas fournie par ModLab (dette avant toute distribution). La fin de session se détecte en sondant `GetVFSProcessList`, pas par le processus lancé (`skse64_loader.exe` passe la main au jeu puis se termine) : tout outil lancé sous le VFS doit réutiliser ce mécanisme. L'instance USVFS porte un nom différent de celle de MO2 (ADR 0001, 0003).
 - Conflits de fichiers : le dernier de la séquence reçue gagne. Le Core ne décide pas de l'ordre (`conflicts.rs:6,44`, ADR 0002). Il ignore les fichiers de rangement (`meta.ini`, `thumbs.db`, `desktop.ini`), sinon tout serait en conflit (`conflicts.rs:187`, liste non exhaustive). Pour MO2, la 1re ligne de `modlist.txt` est la priorité maximale ; l'import inverse la séquence (`mo2.rs:29,79,90`). Les instances importées avant le 24 nov. gardent l'ordre inversé.
 - L'import MO2 est en lecture seule, par chemin source, hors CAS (ADR 0003). Conséquences : si MO2 est déplacé, les mods pointent dans le vide ; aucun verrou entre MO2 et ModLab ; l'import est une photo, pas une synchronisation. Aucun déploiement qui écrit vraiment dans le dossier du jeu ne doit sortir avant que les mods passent par le CAS.
@@ -192,14 +194,14 @@ Le réel et la cible ne coïncident pas sur les points suivants. Aucune solution
 | --- | --- | --- |
 | E1 | Le Core connaît Minecraft : colonnes et champs `mc_loader`, `mc_loader_version`, `mc_game_version` ; liste figée de loaders | `crates/modlab-core/src/lib.rs:232-247,341-343` ; `crates/modlab-core/src/loadout.rs:249` |
 | E2 | Le vocabulaire de sections de jeu (`Packs`, `Worlds`, `Servers`) est dans l'enum du Core | `crates/modlab-core/src/game_adapter.rs:33-35` |
-| E3 | L'hôte Tauri est un second moteur : lancement, déploiement USVFS, `plugins.txt`, FOMOD, synchro du loader Minecraft y vivent | `crates/modlab-ui/src/commands/launch.rs:809,884,918` ; `crates/modlab-ui/src/commands/mods.rs:436,912,1084` ; `crates/modlab-ui/src/lib.rs:362,392` |
-| E4 | Le contrat `GameAdapter` ne couvre pas le lancement, le déploiement ni le diagnostic | `crates/modlab-core/src/game_adapter.rs:821-824` |
+| E3 | L'hôte Tauri est un second moteur : déploiement USVFS d'installation, `plugins.txt`, FOMOD, synchro du loader Minecraft y vivent. Le **lancement** en est sorti (réglé le 30 nov., lot E : Core `session`, adaptateurs, hôte réduit aux commandes) | `crates/modlab-ui/src/commands/mods.rs` ; `crates/modlab-ui/src/lib.rs` |
+| E4 | Le contrat `GameAdapter` ne couvre pas le déploiement ni le diagnostic. ~~Le lancement~~ Réglé le 30 nov. (lot E) : contrat de lancement et réglages graphiques | `crates/modlab-core/src/game_adapter.rs` (section « Launch contract ») |
 | E5 | ~~La liste des adaptateurs est figée à deux, dans l'hôte~~ Réglé le 28 nov. (lot A) : registre `AdapterRegistry` dans le Core, rempli par l'hôte au démarrage ; la liste des jeux branchés reste écrite dans l'hôte (c'est son rôle d'assembler) | `crates/modlab-core/src/adapter_registry.rs` |
 | E6 | Pas de Provider : le Core ne connaît aucune plateforme de mods, `source_host` est une chaîne | `crates/modlab-core/src/lib.rs:5-7` ; `crates/README.md`, section `modlab-game-minecraft` (« Pas encore ») |
 | E7 | Pas de MCP : aucun crate, aucune dépendance. L'interface affiche deux lignes « Phase 3 » | `Cargo.toml:2-9` ; `ui/src/components/Features/Settings/SettingsPane.tsx:814-826` |
 | E8 | SQLite sans WAL ni `busy_timeout`. L'écrivain unique repose sur un `Mutex` dans le seul process Tauri ; la CLI ouvre le même fichier | `crates/modlab-core/src/lib.rs:259-264` ; `crates/modlab-ui/src/lib.rs:25` ; `crates/modlab-cli/src/main.rs:12-19` |
 | E9 | Le CAS n'est pas branché sur l'installation : seule la CLI l'utilise | `crates/modlab-cli/src/main.rs:182` ; aucun `Store` dans `crates/modlab-ui/src` ni dans les adaptateurs |
-| E10 | Le cycle de transaction est partiel : approbation immédiate sans humain, instantané en base seulement, lancement SKSE et `sync_engine_mod_direct_install` hors cycle | `crates/modlab-core/src/transaction.rs:1-40,250-327` ; `.bframe/ETAT.md` (ligne Refactor) |
+| E10 | Le cycle de transaction est partiel : approbation immédiate sans humain, instantané en base seulement, `sync_engine_mod_direct_install` hors cycle. ~~Lancement SKSE hors cycle~~ Réglé le 30 nov. (lot E) : SKSE passe par un manifeste, un journal de fichiers en attente et une garde qui défait en cas d'échec | `crates/modlab-core/src/transaction.rs:1-40,250-327` ; `.bframe/ETAT.md` (ligne Refactor) |
 | E11 | L'UI compare l'identifiant de jeu en plus des capabilities (14 comparaisons) | `ui/src/api.ts:2267,2374` ; `ui/src/app/useMcLoaderBranch.ts:155,258` ; `ui/src/App.tsx:395` ; `ui/src/components/Features/Instance/BranchHeader.tsx:50` ; `ui/src/spaces/instance/useInstanceSpace.ts:504,519` |
 | E12 | La CLI n'a pas d'option `--json` ni de test d'intégration | `crates/modlab-cli/src/main.rs:3,40-130` |
 | E13 | LOOT est déclaré comme outil mais non intégré (pas de tri). xEdit : aucun code | `crates/modlab-game-skyrim/src/lib.rs:41-44` (`id: "loot"`) |
@@ -213,7 +215,7 @@ Le réel et la cible ne coïncident pas sur les points suivants. Aucune solution
 | --- | --- | --- |
 | Pas d'équivalent Rust à Mutagen (lecture typée des records Bethesda) | Pas d'analyse de conflits au niveau des records | `esplugin` ne lit que les en-têtes. xEdit orchestré reste l'option sans nouveau risque ; un parseur Rust ou un sidecar .NET Mutagen sont des replis. Pas de code ni de décision (ROADMAP, « analyse fine des plugins »). xEdit n'est pas installé sur la machine de test (`spikes/README.md`) |
 | Le déploiement USVFS dépend d'une installation MO2 et d'une DLL d'un autre âge | Lancement Skyrim bloqué sans la DLL | Non testé en jeu sur cette machine (`.bframe/TACHES.md`, lot 1) |
-| Perte de fichiers par un bug du moteur | Perte de confiance | Corbeille interne, installation préparée puis renommée. Lancement SKSE hors cycle (E10) |
+| Perte de fichiers par un bug du moteur | Perte de confiance | Corbeille interne, installation préparée puis renommée. Lancement SKSE : manifeste, journal des fichiers en attente et garde (lot E, 30 nov.) ; reste E10 pour `sync_engine_mod_direct_install` |
 | Le second moteur dans l'hôte Tauri grossit | Core et hôte divergent, difficile à tester | E3 |
 | Services tiers non maîtrisés (client Microsoft, pages Nexus) | Casse sans préavis | Client Prism par défaut ; second WebView2 |
 | Conditions des plateformes de mods | Le navigateur Modrinth prévu peut être refusé | Modrinth interdit d'afficher modrinth.com dans une application ; son API demande un User-Agent et limite à 300 requêtes par minute. CurseForge demande une clé d'API, et certains mods refusent la distribution par un tiers. À vérifier avant le navigateur Modrinth |

@@ -113,6 +113,7 @@ Défauts relevés par la contre-vérification, pour le lot 2 (Bilan de la Phase 
 
 ## Plus tard
 
+- [ ] Lancement Skyrim : la préparation (copie SKSE, liaison USVFS de tous les mods) tient le verrou de la base ; la fenêtre peut se figer quelques instants pendant ce temps. Libérer le verrou pendant les entrées-sorties (relecture E1-E3, 2026-11-30)
 - [ ] Déplacements, deux trous de plantage restants (aucune perte, ancien gardé) : plantage entre le renommage sur un même disque et l'écriture de la base (la base pointe l'ancien nom) ; plantage après la copie complète et avant le réglage (copie non référencée à la destination, à vider à la main). `moves-in-progress.json` peut servir à les réparer au démarrage (relecture D4/D5, 2026-11-30)
 - [ ] `.exe` de lancement rapide dans le dossier du projet (version compilée + raccourci qui pointe vers le dossier de données) ; à refaire après chaque lot ; jamais ouvert en même temps que `tauri dev`. Repoussé par Benjamin le 2026-11-30, de préférence après le choix du dossier de données (lot D)
 - [ ] Corbeille interne sur un autre disque que l'instance : l'envoi à la corbeille (simple renommage) échoue ; depuis C3c, réinstaller Forge/NeoForge par-dessus échoue alors avec le message de la corbeille (avant : suppression définitive). Prévoir une corbeille par disque ou un déplacement copie+vérif (lot D, avec la racine des données)

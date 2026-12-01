@@ -106,7 +106,7 @@ pub(crate) fn ai_ask(
     if question.chars().count() > 2000 {
         return Err("La question dépasse 2000 caractères.".into());
     }
-    if state.game_running.load(Ordering::SeqCst) {
+    if state.session.is_active() {
         return Err(
             "Un jeu tourne : l'inférence locale est suspendue pendant la \
              session (§6). Relance ta demande une fois la partie terminée."

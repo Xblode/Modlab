@@ -48,6 +48,7 @@ pub mod path_repair;
 pub mod progress;
 pub mod redownload;
 pub mod relocate;
+pub mod session;
 pub mod store;
 pub mod transaction;
 pub mod trash;

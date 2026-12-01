@@ -306,16 +306,21 @@ pub fn prepare_launch(
         check_engine_matches_game(&row.name, &row.source_path, game_version)
             .map_err(|why| format!("Lancement annulé. {why}"))?;
     }
-    let report = crate::engine::ensure_engine_installed(rows, install_root, store)
+    // Half copies of an interrupted run go first (`install_root_files` sweeps
+    // them too, but a launch with no engine mod must clean as well).
+    let swept = crate::engine::sweep_stale_tmp(install_root);
+    let mut report = crate::engine::ensure_engine_installed(rows, install_root, store)
         .map_err(|e| format!("Impossible de copier SKSE dans le dossier du jeu : {e}"))?;
+    report.swept.extend(swept);
     let status = detect_with_version(install_root, game_version);
     match status.launch_refusal() {
         Some(reason) => {
-            // Copies from this attempt must not linger when launch is refused
-            // (missing DLL, wrong version on disk after a failed ensure, …).
-            if !report.copied.is_empty() {
-                let _ =
-                    crate::engine::uninstall_root_files(install_root, store, Some(&report.copied));
+            // What this attempt placed, and what it adopted from a crash,
+            // goes back out with no trace in the store (`rollback_root_files`).
+            let undo = report.guarded();
+            if !undo.is_empty() {
+                let _ = crate::engine::rollback_root_files(install_root, store, &undo);
+                crate::engine::clear_pending(store, &undo);
             }
             Err(reason)
         }
@@ -1181,5 +1186,147 @@ init complete
         ]);
 
         assert_eq!(names, ["x.dll"]);
+    }
+
+    // ---- Lot E-0 characterization: launch preparation as it is today. ----
+
+    fn manifest_text(store: &Path) -> String {
+        fs::read_to_string(store.join("engine-files.tsv")).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_refusal_after_the_copy_takes_the_copies_back_out_and_leaves_no_trace() {
+        // The version check passes (a loader-only mod has nothing to compare),
+        // the files are copied, then the post-copy detection refuses: no
+        // runtime DLL for this game. `prepare_launch` itself undoes the copy.
+        let loader_only = tempfile::tempdir().unwrap();
+        fs::write(loader_only.path().join("skse64_loader.exe"), b"mod loader").unwrap();
+        let game = fake_game(&["SkyrimSE.exe"]);
+        fs::write(game.path().join("skse64_loader.exe"), b"hand-made loader").unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let rows = [row("SKSE64", loader_only.path(), true)];
+
+        let err = prepare_launch(&rows, game.path(), Some(v(1, 7, 104)), store.path()).unwrap_err();
+
+        assert!(!err.is_empty());
+        // The player's own loader is back, byte for byte.
+        assert_eq!(
+            fs::read(game.path().join("skse64_loader.exe")).unwrap(),
+            b"hand-made loader"
+        );
+        // E3: the rolled-back attempt leaves no trace in the store.
+        assert!(!store.path().join("retired").exists());
+        assert_eq!(manifest_text(store.path()), "");
+        assert!(crate::engine::pending_names(store.path()).is_empty());
+    }
+
+    #[test]
+    fn files_left_by_a_crash_are_adopted_by_the_next_launch_guard() {
+        let skse = fake_skse_mod_for_1_7_104();
+        let game = fake_game(&["SkyrimSE.exe"]);
+        let store = tempfile::tempdir().unwrap();
+        let rows = [row("SKSE64", skse.path(), true)];
+
+        // First launch: the guard is never dropped (what a crash does to it).
+        let (report, _) =
+            prepare_launch(&rows, game.path(), Some(v(1, 7, 104)), store.path()).unwrap();
+        let guard = crate::engine::EngineInstallGuard::after_install(
+            game.path().to_path_buf(),
+            store.path().to_path_buf(),
+            report.copied,
+        );
+        std::mem::forget(guard);
+        assert!(game.path().join("skse64_loader.exe").is_file());
+
+        // Next launch: the manifest knows the files, they are byte-identical,
+        // and the pending journal says no guard ever committed them.
+        let (second, status) =
+            prepare_launch(&rows, game.path(), Some(v(1, 7, 104)), store.path()).unwrap();
+        assert_eq!(status.state, SkseState::Ok);
+        assert!(second.copied.is_empty());
+        assert!(second.backed_up.is_empty());
+        assert_eq!(second.identical.len(), 2);
+        assert_eq!(second.adopted.len(), 2, "adopted: {:?}", second.adopted);
+        assert_eq!(manifest_text(store.path()).lines().count(), 2);
+
+        // E3: this launch's guard owns them now: abandoned, they go back out.
+        drop(crate::engine::EngineInstallGuard::after_install(
+            game.path().to_path_buf(),
+            store.path().to_path_buf(),
+            second.guarded(),
+        ));
+        assert!(!game.path().join("skse64_loader.exe").exists());
+        assert!(!game.path().join("skse64_1_7_104.dll").exists());
+        assert_eq!(manifest_text(store.path()), "");
+        assert!(crate::engine::pending_names(store.path()).is_empty());
+    }
+
+    #[test]
+    fn a_committed_launch_is_not_adopted_by_the_next_one() {
+        let skse = fake_skse_mod_for_1_7_104();
+        let game = fake_game(&["SkyrimSE.exe"]);
+        let store = tempfile::tempdir().unwrap();
+        let rows = [row("SKSE64", skse.path(), true)];
+        let (report, _) =
+            prepare_launch(&rows, game.path(), Some(v(1, 7, 104)), store.path()).unwrap();
+        crate::engine::EngineInstallGuard::after_install(
+            game.path().to_path_buf(),
+            store.path().to_path_buf(),
+            report.guarded(),
+        )
+        .commit();
+
+        let (second, _) =
+            prepare_launch(&rows, game.path(), Some(v(1, 7, 104)), store.path()).unwrap();
+        assert!(second.adopted.is_empty());
+        assert_eq!(second.identical.len(), 2);
+    }
+
+    #[test]
+    fn a_refused_launch_also_takes_back_what_it_adopted() {
+        let skse = fake_skse_mod_for_1_7_104();
+        let game = fake_game(&["SkyrimSE.exe"]);
+        let store = tempfile::tempdir().unwrap();
+        let rows = [row("SKSE64", skse.path(), true)];
+        let (report, _) =
+            prepare_launch(&rows, game.path(), Some(v(1, 7, 104)), store.path()).unwrap();
+        std::mem::forget(crate::engine::EngineInstallGuard::after_install(
+            game.path().to_path_buf(),
+            store.path().to_path_buf(),
+            report.copied,
+        ));
+        // The runtime DLL then goes missing from the mod and the game folder:
+        // the post-copy check refuses, the adopted loader must not linger.
+        fs::remove_file(game.path().join("skse64_1_7_104.dll")).unwrap();
+        fs::remove_file(skse.path().join("skse64_1_7_104.dll")).unwrap();
+        prepare_launch(&rows, game.path(), Some(v(1, 7, 104)), store.path()).unwrap_err();
+        assert!(!game.path().join("skse64_loader.exe").exists());
+        assert!(!store.path().join("retired").exists());
+        assert!(!manifest_text(store.path()).contains("skse64_loader.exe"));
+    }
+
+    #[test]
+    fn skse_files_stay_in_the_game_folder_after_a_committed_launch_current_behavior() {
+        let skse = fake_skse_mod_for_1_7_104();
+        let game = fake_game(&["SkyrimSE.exe"]);
+        let store = tempfile::tempdir().unwrap();
+        let rows = [row("SKSE64", skse.path(), true)];
+
+        let (report, _) =
+            prepare_launch(&rows, game.path(), Some(v(1, 7, 104)), store.path()).unwrap();
+        let mut guard = crate::engine::EngineInstallGuard::after_install(
+            game.path().to_path_buf(),
+            store.path().to_path_buf(),
+            report.copied,
+        );
+        guard.commit();
+        drop(guard);
+
+        // E4 will change this: after a successful game the real game folder
+        // still holds the SKSE files; nothing takes them out.
+        assert!(game.path().join("skse64_loader.exe").is_file());
+        assert!(game.path().join("skse64_1_7_104.dll").is_file());
+        assert_eq!(manifest_text(store.path()).lines().count(), 2);
+        assert!(!store.path().join("retired").exists());
     }
 }

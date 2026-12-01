@@ -11,8 +11,6 @@ use modlab_game_skyrim::SkyrimAdapter;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Mutex;
 
 struct Env {
     data: tempfile::TempDir,
@@ -21,22 +19,7 @@ struct Env {
 
 fn env() -> Env {
     let data = tempfile::tempdir().unwrap();
-    let state = AppState {
-        core: Mutex::new(Core::open_in_memory().unwrap()),
-        data_root: data.path().to_path_buf(),
-        game_running: AtomicBool::new(false),
-        session_stop: AtomicBool::new(false),
-        minecraft_pid: Mutex::new(None),
-        active_session_loadout: Mutex::new(None),
-        active_game: Mutex::new(None),
-        active_loadout: Mutex::new(None),
-        in_flight: Mutex::new(Vec::new()),
-        browser_page: Mutex::new(None),
-        pending_origins: Mutex::new(Vec::new()),
-        last_session: Mutex::new(None),
-        busy_mods: Mutex::new(std::collections::HashSet::new()),
-        msa_pending: Mutex::new(None),
-    };
+    let state = AppState::for_tests(Core::open_in_memory().unwrap(), data.path().to_path_buf());
     Env { data, state }
 }
 

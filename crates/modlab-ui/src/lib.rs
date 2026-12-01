@@ -20,30 +20,23 @@ mod reconcile;
 mod source_page;
 mod win_recycler;
 
-use commands::launch::{skyrim_install_paths, SessionReportDto};
 use modlab_core::adapter_registry::AdapterRegistry;
 use modlab_core::game_adapter::{GameAdapter, ToolClassifyQuery};
-use modlab_core::{download, loadout, transaction, Core};
+use modlab_core::{download, loadout, Core};
 use modlab_game_minecraft::MinecraftAdapter;
 use modlab_game_skyrim::SkyrimAdapter;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub struct AppState {
     core: Mutex<Core>,
     data_root: PathBuf,
-    /// §6 lifecycle guard: the local LLM is never allowed to infer while a
-    /// game session runs. `launch_skse` sets this for the whole session.
-    game_running: AtomicBool,
-    /// Raised by `stop_game_session`; the session thread polls this.
-    pub(crate) session_stop: AtomicBool,
-    /// JVM PID while a Minecraft session is active (`stop_game_session` uses it).
-    pub(crate) minecraft_pid: Mutex<Option<u32>>,
-    /// Loadout tied to the in-flight session (for forced stop / reports).
-    pub(crate) active_session_loadout: Mutex<Option<i64>>,
+    /// The one game session of the app (the Core owns its life: state, branch,
+    /// instance, tracked PIDs, stop flag, last report). §6: the local LLM is
+    /// never allowed to infer while it is active.
+    pub(crate) session: modlab_core::session::Session,
     /// Whichever game's page the embedded browser was last opened on — set
     /// by `browser_show`. Downloads captured while browsing land under this
     /// game's own subfolder (`downloads::on_requested`); `None` before the
@@ -64,15 +57,33 @@ pub struct AppState {
     /// Page and host snapshotted when a transfer starts, so a capture that
     /// is filed only at the end still has them.
     pending_origins: Mutex<Vec<downloads::PendingOrigin>>,
-    /// What SKSE's journals said about the last finished session — kept so a
-    /// reloaded window can still show it (`game_session_state`).
-    last_session: Mutex<Option<SessionReportDto>>,
     /// Mod ids whose install, archive inspection, or uninstall is running
     /// on a background thread. A second call for the same id is refused.
     /// Different ids may overlap; `core` still serializes database writes.
     busy_mods: Mutex<HashSet<i64>>,
     /// In-flight Microsoft device-code login (Compte).
     msa_pending: Mutex<Option<commands::msa::PendingMsaLogin>>,
+}
+
+#[cfg(test)]
+impl AppState {
+    /// The one `AppState` every test builds (instead of a copy of the field
+    /// list in each test module): nothing browsing, no session, nothing busy,
+    /// over the given `core` and `data_root`.
+    pub(crate) fn for_tests(core: Core, data_root: PathBuf) -> AppState {
+        AppState {
+            core: Mutex::new(core),
+            data_root,
+            session: modlab_core::session::Session::new(),
+            active_game: Mutex::new(None),
+            active_loadout: Mutex::new(None),
+            in_flight: Mutex::new(Vec::new()),
+            browser_page: Mutex::new(None),
+            pending_origins: Mutex::new(Vec::new()),
+            busy_mods: Mutex::new(HashSet::new()),
+            msa_pending: Mutex::new(None),
+        }
+    }
 }
 
 /// Released on drop, including when the background job returns an error.
@@ -132,6 +143,7 @@ impl AppState {
     /// under the `busy_mods` lock, so no operation can start in between.
     pub(crate) fn claim_trash_run(&self) -> Result<ModBusyGuard<'_>, String> {
         let mut busy = self.busy_mods.lock().map_err(|e| e.to_string())?;
+        self.refuse_if_game_runs("vide la corbeille quand elle est finie.")?;
         if busy.contains(&TRASH_RUN) {
             return Err("La corbeille est déjà en train d'être vidée.".into());
         }
@@ -166,6 +178,7 @@ impl AppState {
     /// held, every `claim_mod` is refused (one step under the `busy_mods` lock).
     pub(crate) fn claim_free_space_run(&self) -> Result<ModBusyGuard<'_>, String> {
         let mut busy = self.busy_mods.lock().map_err(|e| e.to_string())?;
+        self.refuse_if_game_runs("libère de l'espace quand elle est finie.")?;
         if busy.contains(&FREE_SPACE_RUN) {
             return Err("De l'espace est déjà en train d'être libéré.".into());
         }
@@ -244,6 +257,39 @@ impl AppState {
         Ok(())
     }
 
+    /// The « busy » rule, game side: an exclusive run (move, trash emptying,
+    /// freeing space) is refused while a game session is active, whichever
+    /// game. `then` finishes the French sentence (« réessaie quand elle est
+    /// finie. »). The other direction is [`Self::refuse_if_exclusive_run`].
+    pub(crate) fn refuse_if_game_runs(&self, then: &str) -> Result<(), String> {
+        if self.session.is_active() {
+            return Err(format!("Une partie est en cours : {then}"));
+        }
+        Ok(())
+    }
+
+    /// The « busy » rule, run side: a game cannot start while a move, a trash
+    /// emptying or a free-space run holds its claim. Called by the launch
+    /// AFTER it took the session, so a run and a launch that start together
+    /// cannot both go: whoever comes second sees the first.
+    pub(crate) fn refuse_if_exclusive_run(&self) -> Result<(), String> {
+        let busy = self.busy_mods.lock().map_err(|e| e.to_string())?;
+        if busy.contains(&MOVE_RUN) {
+            return Err("Un déplacement est en cours : réessaie quand il est fini.".into());
+        }
+        if busy.contains(&TRASH_RUN) {
+            return Err(
+                "La corbeille est en train d'être vidée : réessaie dans un instant.".into(),
+            );
+        }
+        if busy.contains(&FREE_SPACE_RUN) {
+            return Err(
+                "De l'espace est en train d'être libéré : réessaie dans un instant.".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// True while a move holds its claim (for ever after a data move that
     /// succeeded: the app restarts).
     pub(crate) fn move_running(&self) -> bool {
@@ -264,15 +310,6 @@ where
     match tauri::async_runtime::spawn_blocking(job).await {
         Ok(result) => result,
         Err(err) => Err(format!("tâche interrompue : {err}")),
-    }
-}
-
-/// Resets `game_running` on drop — including on every early-return path.
-pub(crate) struct GameSessionGuard<'a>(pub(crate) &'a AtomicBool);
-
-impl Drop for GameSessionGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -892,24 +929,11 @@ pub(crate) fn fill_branch_categories(core: &Core, loadout_id: i64) -> Result<(),
     Ok(())
 }
 
-/// ModLab's own folder for what it did to the game's install root: the
-/// manifest of copied engine files, the originals set aside, the files taken
-/// back out (`modlab_game_skyrim::engine`).
-pub(crate) fn engine_store_dir(data_root: &Path) -> PathBuf {
-    data_root.join("engine").join(SkyrimAdapter.id())
-}
-
-/// If `mod_id` is Skyrim's engine mod (SKSE — recognised by its content, a
-/// `skse64_loader.exe` at the top of its folder, never by its name), mirror
-/// the enabled state it is about to take onto the real install root: only its
-/// root files (loader, `skse64_*.dll`) are concerned, see
-/// `modlab_game_skyrim::engine`. A no-op for every other mod, every other
-/// game, and an archived (not yet extracted) row. The launch also copies
-/// them when needed (`skse::prepare_launch`), so this is not the only way in.
-///
-/// Returns a guard the caller must [`commit`](modlab_game_skyrim::engine::EngineInstallGuard::commit)
-/// only after the Plan DB mutation succeeds. Drop without commit restores the
-/// previous install-root state. `Ok(None)` means nothing was done on disk.
+/// Skyrim's engine mod (SKSE) mirrored onto the real install root when its
+/// enabled state changes: the work is the adapter's
+/// (`modlab_game_skyrim::launch::sync_engine_mod`); the host only refuses it
+/// while a game runs. Returns a guard the caller must commit only after the
+/// Plan DB mutation succeeded; dropped without commit it restores the folder.
 pub(crate) fn sync_engine_mod_direct_install(
     core: &Core,
     state: &AppState,
@@ -917,91 +941,18 @@ pub(crate) fn sync_engine_mod_direct_install(
     mod_id: i64,
     enabled: bool,
 ) -> Result<Option<modlab_game_skyrim::engine::EngineInstallGuard>, String> {
-    let is_skyrim = loadout::list(core)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .any(|l| l.id == loadout_id && l.game_id == SkyrimAdapter.id());
-    if !is_skyrim {
-        return Ok(None);
-    }
     let rows = loadout::entries(core, loadout_id).map_err(|e| e.to_string())?;
-    let Some(row) = rows.into_iter().find(|r| r.mod_id == mod_id) else {
-        return Ok(None);
-    };
-    if row.status != loadout::STATUS_INSTALLED
-        || !modlab_game_skyrim::engine::is_engine_content(&row.source_path)
-    {
-        return Ok(None);
-    }
-    if state.game_running.load(Ordering::SeqCst) {
+    let touches_engine = rows.iter().any(|r| {
+        r.mod_id == mod_id
+            && r.status == loadout::STATUS_INSTALLED
+            && modlab_game_skyrim::engine::is_engine_content(&r.source_path)
+    });
+    if touches_engine && state.session.is_active() {
         return Err(
             "Une partie est en cours : SKSE ne peut pas être modifié avant sa fin.".to_string(),
         );
     }
-    let Some(install_root) = resolve_slot(core, &SkyrimAdapter, "root") else {
-        return Ok(None);
-    };
-    let store = engine_store_dir(&state.data_root);
-    if enabled {
-        // Same rule as at launch: a SKSE built for another game version is
-        // never copied over the one the game folder already has.
-        let game_version = skyrim_install_paths(core)
-            .and_then(|(_, exe)| modlab_game_skyrim::skse::read_exe_version(&exe));
-        modlab_game_skyrim::skse::check_engine_matches_game(
-            &row.name,
-            &row.source_path,
-            game_version,
-        )?;
-    }
-    let (summary, guard) = if enabled {
-        let report =
-            modlab_game_skyrim::engine::install_root_files(&row.source_path, &install_root, &store)
-                .map_err(|e| e.to_string())?;
-        let summary = format!(
-            "SKSE : {} fichier(s) copié(s), {} mis de côté, {} déjà identique(s)",
-            report.copied.len(),
-            report.backed_up.len(),
-            report.identical.len()
-        );
-        let guard = modlab_game_skyrim::engine::EngineInstallGuard::after_install(
-            install_root,
-            store,
-            report.copied,
-        );
-        (summary, guard)
-    } else {
-        let names = modlab_game_skyrim::engine::engine_root_files(&row.source_path)
-            .map_err(|e| e.to_string())?;
-        let report =
-            modlab_game_skyrim::engine::uninstall_root_files(&install_root, &store, Some(&names))
-                .map_err(|e| e.to_string())?;
-        let summary = format!(
-            "SKSE : {} fichier(s) retiré(s), {} original(aux) remis, {} laissé(s) car modifié(s)",
-            report.removed.len(),
-            report.restored.len(),
-            report.left_alone.len()
-        );
-        let guard = modlab_game_skyrim::engine::EngineInstallGuard::after_uninstall(
-            install_root,
-            store,
-            row.source_path,
-            report.removed,
-        );
-        (summary, guard)
-    };
-    let mut tx = transaction::Transaction::new(core, "skyrim.engine");
-    tx.step(summary);
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(Some(guard))
-}
-
-/// Where an instance's own `plugins.txt` lives: the data root, keyed by
-/// loadout id like `mods/<id>` (a rename must not orphan it).
-pub(crate) fn instance_plugins_txt(data_root: &Path, loadout_id: i64) -> PathBuf {
-    data_root
-        .join("loadouts")
-        .join(loadout_id.to_string())
-        .join("plugins.txt")
+    modlab_game_skyrim::launch::sync_engine_mod(core, &state.data_root, loadout_id, mod_id, enabled)
 }
 
 /// Open the database in `data_root`, repair what needs it, and manage the
@@ -1061,16 +1012,12 @@ pub(crate) fn start_engine(app: &tauri::AppHandle, data_root: PathBuf) -> Result
     let managed = app.manage(AppState {
         core: Mutex::new(core),
         data_root,
-        game_running: AtomicBool::new(false),
-        session_stop: AtomicBool::new(false),
-        minecraft_pid: Mutex::new(None),
-        active_session_loadout: Mutex::new(None),
+        session: modlab_core::session::Session::new(),
         active_game: Mutex::new(None),
         active_loadout: Mutex::new(None),
         in_flight: Mutex::new(Vec::new()),
         browser_page: Mutex::new(None),
         pending_origins: Mutex::new(Vec::new()),
-        last_session: Mutex::new(None),
         busy_mods: Mutex::new(HashSet::new()),
         msa_pending: Mutex::new(None),
     });
@@ -1140,6 +1087,10 @@ pub fn run() {
                 }
             }
             Ok(())
+        })
+        // Closing ModLab during a game is refused (with a message).
+        .on_window_event(|window, event| {
+            commands::session::refuse_close_during_session(window, event)
         })
         .invoke_handler(tauri::generate_handler![
             first_run::data_root_status,
@@ -1221,21 +1172,21 @@ pub fn run() {
             commands::mods::preview_fomod,
             commands::mods::fomod_image,
             commands::mods::install_fomod,
-            commands::launch::launch_skse,
-            commands::launch::launch_minecraft,
-            commands::launch::test_launch_minecraft,
-            commands::launch::sync_branch_files,
+            commands::launch_skyrim::launch_skse,
+            commands::launch_minecraft::launch_minecraft,
+            commands::launch_minecraft::test_launch_minecraft,
+            commands::launch_minecraft::sync_branch_files,
             commands::msa::msa_account_status,
             commands::msa::msa_set_client_id,
             commands::msa::msa_begin_login,
             commands::msa::msa_poll_login,
             commands::msa::msa_cancel_login,
             commands::msa::msa_disconnect,
-            commands::launch::skse_status,
-            commands::launch::game_session_state,
-            commands::launch::stop_game_session,
-            commands::launch::skyrim_graphics_settings,
-            commands::launch::set_skyrim_graphics_settings,
+            commands::launch_skyrim::skse_status,
+            commands::session::game_session_state,
+            commands::session::stop_game_session,
+            commands::graphics::skyrim_graphics_settings,
+            commands::graphics::set_skyrim_graphics_settings,
             commands::assistant::ai_ask,
             commands::loadouts::get_transactions,
             commands::loadouts::snapshot_loadout,

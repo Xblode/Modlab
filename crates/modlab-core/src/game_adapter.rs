@@ -7,7 +7,10 @@
 //! adapters share a behaviour; a Skyrim-only rule never lands here.
 
 use crate::loadout::LoadoutEntryRow;
+use crate::session::SessionReport;
+use crate::Core;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 /// What's known about one detected game installation.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -1082,7 +1085,170 @@ pub trait GameAdapter: Send + Sync {
     ) -> Result<Option<EnabledChange>, String> {
         Ok(None)
     }
+
+    // ----- Launch contract (implemented by Minecraft and Skyrim) -----
+    //
+    // A game that can be launched answers these; the default says « this
+    // game cannot launch ». The host owns the session (`crate::session`): it
+    // takes the single access, then calls prepare -> start -> follow ->
+    // finish, and `stop_launch` on request. Minecraft and Skyrim both implement
+    // them.
+
+    /// Make the game ready to start (files in place, command built...). The
+    /// returned object undoes what it changed if it is dropped before
+    /// `start_launch` takes it.
+    fn prepare_launch(&self, _ctx: &LaunchContext<'_>) -> Result<Box<dyn PreparedLaunch>, String> {
+        Err(NO_LAUNCH.to_string())
+    }
+
+    /// Start the process. Consumes the prepared launch: from here the
+    /// running game owns what must be undone at the end.
+    fn start_launch(
+        &self,
+        _prepared: Box<dyn PreparedLaunch>,
+    ) -> Result<Box<dyn RunningGame>, String> {
+        Err(NO_LAUNCH.to_string())
+    }
+
+    /// Wait for the game to end, polling `stop` (the session's stop flag) and
+    /// handing every chunk of the game's output to `on_log`.
+    fn follow_launch(
+        &self,
+        _running: &mut dyn RunningGame,
+        _stop: &AtomicBool,
+        _on_log: &mut dyn FnMut(&LogChunk),
+    ) -> Result<LaunchOutcome, String> {
+        Err(NO_LAUNCH.to_string())
+    }
+
+    /// [`follow_launch`](Self::follow_launch) that also reports, every time it
+    /// looks, the processes the game really has right now (`on_pids` gets the
+    /// whole current set). A game whose launcher exits at once and leaves the
+    /// real game under another process (Skyrim's SKSE loader) needs it, so
+    /// that « Arrêter » reaches the game and nothing else. The default
+    /// reports nothing and follows as before.
+    fn follow_launch_tracking(
+        &self,
+        running: &mut dyn RunningGame,
+        stop: &AtomicBool,
+        on_log: &mut dyn FnMut(&LogChunk),
+        _on_pids: &mut dyn FnMut(&[u32]),
+    ) -> Result<LaunchOutcome, String> {
+        self.follow_launch(running, stop, on_log)
+    }
+
+    /// Close the processes ModLab started: the given `pids`, never anything
+    /// found by name. Returns what could not be closed, in French.
+    fn stop_launch(&self, _pids: &[u32]) -> Vec<String> {
+        vec![NO_LAUNCH.to_string()]
+    }
+
+    /// Wrap up after the game ended (tear down, read the game's journals) and
+    /// say what happened.
+    fn finish_launch(
+        &self,
+        _running: Box<dyn RunningGame>,
+        _outcome: LaunchOutcome,
+        loadout_id: i64,
+    ) -> SessionReport {
+        SessionReport::new("none", loadout_id, Some(NO_LAUNCH.to_string()), Vec::new())
+    }
+
+    /// The game's graphics settings, as a generic key/value map (camelCase
+    /// keys, `null` for a key the game's file does not set). `Ok(None)` (the
+    /// default): this game has none to show. Reads a file only: no lock of
+    /// the Core is needed, the host resolves the path first (`GraphicsContext`).
+    fn read_graphics(
+        &self,
+        _ctx: &GraphicsContext<'_>,
+    ) -> Result<Option<GraphicsSettings>, String> {
+        Ok(None)
+    }
+
+    /// Write graphics settings (only the keys given; `null` or absent keys
+    /// are left as they are) and return what the file now says. The host has
+    /// already refused during a game (`Session::refuse_if_game_running`). The
+    /// default refuses: the game has no graphics settings ModLab can edit.
+    fn write_graphics(
+        &self,
+        _ctx: &GraphicsContext<'_>,
+        _settings: &GraphicsSettings,
+    ) -> Result<GraphicsSettings, String> {
+        Err(NO_GRAPHICS.to_string())
+    }
 }
+
+/// Answer of the graphics methods a game does not implement.
+pub const NO_GRAPHICS: &str = "Les réglages graphiques de ce jeu ne sont pas pris en charge.";
+
+/// What the graphics methods need: the already resolved settings file (so the
+/// host does not hold the Core's lock during the file access) and the data
+/// root (where the previous file is set aside before a write).
+pub struct GraphicsContext<'a> {
+    /// The game's prefs file (`prefs_file_slot`), `None` when it is unknown.
+    pub file: Option<&'a Path>,
+    pub data_root: &'a Path,
+}
+
+/// Answer of every launch method a game does not implement.
+pub const NO_LAUNCH: &str = "Ce jeu ne sait pas être lancé depuis ModLab.";
+
+/// What the launch methods need to know, without any host type.
+pub struct LaunchContext<'a> {
+    pub core: &'a Core,
+    pub data_root: &'a Path,
+    /// The branch being launched.
+    pub loadout_id: i64,
+    /// Free-form options of the caller (a player name, a test launch...).
+    pub options: serde_json::Value,
+}
+
+/// A launch made ready but not started. Dropping it without handing it to
+/// `start_launch` must put back whatever `prepare_launch` changed.
+pub trait PreparedLaunch: Send {
+    /// A French line to show once the game has started, if any.
+    fn notice(&self) -> Option<String> {
+        None
+    }
+    /// For the adapter that made it, to get its own type back.
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any>;
+}
+
+/// A started game, owned until `finish_launch`. Dropping it must not leave
+/// the game's files in a state the next launch cannot start from.
+pub trait RunningGame: Send {
+    /// The processes ModLab started (the session tracks them).
+    fn pids(&self) -> Vec<u32>;
+    /// A French line to show once the game has started, if any (known only
+    /// when the game was started, for a game that builds its command late).
+    fn notice(&self) -> Option<String> {
+        None
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any>;
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
+/// One chunk of the game's output.
+pub struct LogChunk {
+    /// `"stdout"` or `"stderr"`.
+    pub stream: &'static str,
+    pub text: String,
+}
+
+/// How a followed game ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOutcome {
+    /// A stop was asked and obeyed.
+    pub stopped: bool,
+    /// The process exit code, when there is one.
+    pub exit_code: Option<i32>,
+    /// A problem while following (French), if any.
+    pub error: Option<String>,
+}
+
+/// Graphics settings of a game as `key -> value`; a missing key means the
+/// game's file does not set it.
+pub type GraphicsSettings = std::collections::BTreeMap<String, serde_json::Value>;
 
 /// What [`GameAdapter::set_enabled_files`] did on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1197,5 +1363,27 @@ mod tests {
             dependencies: vec![DeclaredDependency::required("fabric-api")],
         }];
         assert!(Bare.resolve_dependencies(&mods, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_game_that_does_not_launch_says_so() {
+        let core = Core::open_in_memory().unwrap();
+        let ctx = LaunchContext {
+            core: &core,
+            data_root: Path::new("."),
+            loadout_id: 1,
+            options: serde_json::Value::Null,
+        };
+        assert_eq!(Bare.prepare_launch(&ctx).err().as_deref(), Some(NO_LAUNCH));
+        assert!(Bare.stop_launch(&[1]).iter().any(|m| m == NO_LAUNCH));
+        let gfx = GraphicsContext {
+            file: None,
+            data_root: Path::new("."),
+        };
+        assert_eq!(Bare.read_graphics(&gfx), Ok(None));
+        assert_eq!(
+            Bare.write_graphics(&gfx, &GraphicsSettings::new()),
+            Err(NO_GRAPHICS.to_string())
+        );
     }
 }
